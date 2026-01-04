@@ -1,0 +1,66 @@
+
+import torch
+from .device_setup import PARAM_NAMES
+import torch
+import sys
+from pathlib import Path
+
+
+#模型和hspice路径
+
+HSPICE_CMD = r"C:\synopsys\Hspice_P-2019.06-SP1-1\WIN64\hspice.exe" # 修改为你的真实路径
+MODEL_CARD_PATH = r"D:\DeskTop\mn5_spice\model_0.18-0.15.l" # 修改为你的真实模型路径
+
+
+
+
+
+sys.path.append(str(Path(__file__).resolve().parent.parent))
+
+# =========================================================
+# [核心修复] 必须从 device_setup 导入 PARAM_BOUNDS_DICT
+# =========================================================
+from config.device_setup import PARAM_NAMES, PARAM_BOUNDS_DICT
+
+# ================= 1. 核心补丁开关 (Patches) =================
+USE_LHS_INIT = True          # LHS 初始化 (必须开启，否则无法利用物理边界)
+USE_INPUT_WARPING = True     # 输入空间扭曲 (处理非平稳目标函数)
+USE_TURBO_M = True           # TuRBO-m 多信赖域机制
+USE_GATEKEEPER = True        # 门神筛选 (物理约束拦截)
+
+# ================= 2. 运行参数 =================
+N_TRUST_REGIONS = 4          # 信赖域数量 (TuRBO-m 的 m)
+BATCH_SIZE = 8               # 并行 Batch 大小
+N_INIT = 84                  # 初始采样点数量 (通常是维度的 2~3 倍)
+MAX_EVALS = 50             # 总迭代次数预算
+
+# ================= 3. 物理参数边界 (自动转换) =================
+PARAM_DIM = len(PARAM_NAMES)
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+DTYPE = torch.double
+
+# [关键逻辑] 将 device_setup 里的物理字典转换为 Tensor 边界
+# 第一行是 Lower Bounds，第二行是 Upper Bounds
+_lower_bounds = []
+_upper_bounds = []
+
+for name in PARAM_NAMES:
+    # 这里就是你报错的地方，现在上面导入了 PARAM_BOUNDS_DICT，就不会报错了
+    if name in PARAM_BOUNDS_DICT:
+        lb, ub = PARAM_BOUNDS_DICT[name]
+        _lower_bounds.append(lb)
+        _upper_bounds.append(ub)
+    else:
+        # 防御性代码：万一名字对不上，默认给个宽范围 (但最好不要发生)
+        print(f"⚠️ Warning: Parameter '{name}' not found in bounds dict! Using [0, 1].")
+        _lower_bounds.append(0.0)
+        _upper_bounds.append(1.0)
+
+PARAM_BOUNDS = torch.tensor([_lower_bounds, _upper_bounds], dtype=DTYPE, device=DEVICE)
+
+# ================= 4. Gatekeeper 筛选阈值 =================
+# 当 GP 模型的不确定性 (Sigma) 大于此值时，即使参数看起来很烂，也放行去探索
+GATEKEEPER_UNCERTAINTY_TH = 0.5
+
+# 软约束违规时的基础惩罚分 (防止 Loss 变成 NaN)
+SOFT_CONSTRAINT_PENALTY = 1000.0
