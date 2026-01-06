@@ -2,7 +2,7 @@
 * User Customized IV Netlist
 .option post=1 nomod brief
 .temp 25.0
-.include 'C:/Users/long/AppData/Local/Temp/turbo_model_dc4c2d22.l'
+.include 'C:/Users/long/AppData/Local/Temp/turbo_model_60b3b864.l'
 
 
 * 这里的 W_dev 是单指宽度

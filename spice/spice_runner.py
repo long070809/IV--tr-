@@ -443,6 +443,7 @@ def run_simulation(params_dict, sim_config):
                            timeout=30,
                            startupinfo=startupinfo)
             print(f"*** [Attempt {attempt + 1}] HSpice finished. Checking file: {lis_file}")
+
             # B. 检查结果
             if lis_file.exists() and lis_file.stat().st_size > 0:
                 print(f"*** [Attempt {attempt + 1}] .lis exists ({lis_file.stat().st_size} bytes). Parsing...")

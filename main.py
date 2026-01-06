@@ -4,142 +4,176 @@ import numpy as np
 import re
 from pathlib import Path
 
-# 导入你的模块
+# 导入
 from config.turbo_settings import *
-from config.device_setup import PARAM_NAMES, PARAM_BOUNDS_DICT  # <--- 必须导入这个字典！
+from config.device_setup import PARAM_NAMES, PARAM_BOUNDS_DICT
 from data.data_manager import DataManager
 from spice.spice_driver import SpiceDriver
 from optimizer.turbo_agent import TurboAgent
 
 
 def denormalize_params(normalized_tensor):
-    """
-    [关键修复] 将 TuRBO 的 [0, 1] 数值还原为物理真实值
-    """
-    # 1. 从配置中获取边界
-    # 必须确保顺序与 PARAM_NAMES 一致
+    """反归一化工具"""
     lower_bounds = []
     upper_bounds = []
-
     for name in PARAM_NAMES:
         if name in PARAM_BOUNDS_DICT:
             lb, ub = PARAM_BOUNDS_DICT[name]
         else:
-            # 兜底逻辑（正常配置下不应该走到这里）
             lb, ub = 0.0, 1.0
         lower_bounds.append(lb)
         upper_bounds.append(ub)
-
     lbs = np.array(lower_bounds)
     ubs = np.array(upper_bounds)
 
-    # 2. 转为 Numpy
     if torch.is_tensor(normalized_tensor):
         vals = normalized_tensor.detach().cpu().numpy().flatten()
     else:
         vals = np.array(normalized_tensor).flatten()
 
-    # 3. 应用公式: Physical = Lower + Normalized * (Upper - Lower)
     physical_vals = lbs + vals * (ubs - lbs)
-
     return dict(zip(PARAM_NAMES, physical_vals))
+
+
+def calculate_sdr_bounds(agent, top_k=10, expansion=0.1): #agent是一个对象，相当于里面的审计员都在这
+    """
+    [SDR 核心算法]
+    根据历史最好的 K 个点，计算新的缩减边界。
+    参数都是归一化的 [0,1]。
+    expansion: 扩充系数 (论文里的 alpha/gamma)，防止缩太死。
+    """
+    if len(agent.train_Y) < top_k:
+        return None, None
+
+    # 1. 找到最好的 Top-K 个点的索引
+    # train_Y 是负 Loss (越大越好)
+    top_indices = torch.topk(agent.train_Y.flatten(), k=top_k).indices
+
+    # 2. 取出对应的 X (归一化参数)
+    top_X = agent.train_X[top_indices]  # shape: (k, dim)
+
+    # 3. 计算每一维的 Min 和 Max
+    min_vals = top_X.min(dim=0).values
+    max_vals = top_X.max(dim=0).values
+
+    # 4. 计算当前跨度
+    widths = max_vals - min_vals
+
+    # 5. 向外扩充 (SDR 论文逻辑)
+    # 新下限 = Min - 0.1 * Width
+    # 新上限 = Max + 0.1 * Width
+    new_lb = min_vals - expansion * widths
+    new_ub = max_vals + expansion * widths
+
+    # 6. 钳位到 [0, 1] (不能超出物理定义的绝对边界)
+    new_lb = torch.clamp(new_lb, 0.0, 1.0)
+    new_ub = torch.clamp(new_ub, 0.0, 1.0)
+
+    return new_lb, new_ub
 
 
 def main():
     print("==================================================")
-    print("   TuRBO-m + Multi-Fidelity BSIM Extraction")
+    print("   TuRBO-m + SDR + Anisotropic Warping")
     print("==================================================")
 
-    # 1. 加载数据
     dm = DataManager()
     dm.load_all_data()
 
-    # 2. 准备仿真驱动
     driver = SpiceDriver(dm)
-
-    # 3. 准备智能体
     agent = TurboAgent(driver)
+
+
+
+
 
     # 4. 初始化 (LHS)
     agent.init_samples()
 
-    # 5. 主循环
-    print("\n>>> Starting TuRBO Optimization Loop...")
+    # 5. 优化主循环 (带 SDR 调度)
+    print("\n>>> Starting Optimization Loop...")
 
-    # 加个安全检查，防止 MAX_EVALS 小于 BATCH_SIZE 报错
-    n_batches = max(1, MAX_EVALS // BATCH_SIZE)
+    n_total_evals = MAX_EVALS
+    current_evals = N_INIT
+    iteration = 0
 
-    for i in range(n_batches):
-        print(f"\n--- Iteration {i + 1} / {n_batches} ---")
+    # SDR 调度参数
+    SDR_INTERVAL = 5  # 每 40 轮 (Batch) 触发一次 SDR
+    # =========================================================
+    # 🕵️‍♂️ [手动探针] 物理地形侦察
+    # =========================================================
+    print("\n🔍 [Debug Probe] 正在手动扫描 UA 的物理地形...")
+
+
+
+    while current_evals < n_total_evals:
+        iteration += 1
+        print(f"\n--- Iteration {iteration} (Evals: {current_evals}) ---")
+
+        # [SDR 触发逻辑]
+        if iteration > 0 and iteration % SDR_INTERVAL == 0:
+            print(f"\n📉 [SDR Triggered] 正在分析 Top-10 样本以缩减搜索空间...")
+            new_lb, new_ub = calculate_sdr_bounds(agent, top_k=15, expansion=0.1)
+            if new_lb is not None:
+                agent.set_sdr_bounds(new_lb, new_ub)
+
+                # 打印一下 Vth0 (假设是第0个) 的新范围看看
+                print(f"    Debug: Vth0 New Range (Norm): [{new_lb[0]:.3f}, {new_ub[0]:.3f}]")
+
         try:
             agent.step()
+            current_evals += BATCH_SIZE  # 近似计数
         except KeyboardInterrupt:
-            print("\n⚠️ 用户中断优化，正在保存当前最佳结果...")
+            print("\n⚠️ User interrupted.")
             break
         except Exception as e:
-            print(f"\n❌ 优化过程出错: {e}")
+            print(f"\n❌ Error: {e}")
             break
 
-    # 6. 保存最佳历史
+    # 6. 保存最佳结果
     print("\n===========================================")
-    print("🏆 优化结束！正在导出最佳模型...")
+    print("🏆 Optimization Finished!")
     print("===========================================")
 
-    # 1. 找到历史最佳点
-    if len(agent.train_Y) == 0:
-        print("❌ 未收集到数据。")
-        return
+    if len(agent.train_Y) == 0: return
 
-    # train_Y 是负的 Loss (因为 BoTorch 是最大化)，所以找 max
     best_idx = agent.train_Y.argmax().item()
     best_loss = -agent.train_Y[best_idx].item()
-
-    # [注意] 这里拿到的是原始归一化参数 [0, 1]
     raw_best_tensor = agent.train_X[best_idx]
 
     print(f"🌟 Best Loss: {best_loss:.6e}")
-    print(f"📍 Best Params Index: {best_idx}")
 
-    # 2. [修复] 反归一化为物理数值
-    # 千万不能直接用 raw_best_tensor！
+    # 反归一化并保存
     best_params_dict = denormalize_params(raw_best_tensor)
 
-    print("\n📝 最佳物理参数列表 (前10个):")
+    print("\n📝 Best Parameters:")
     count = 0
     for k, v in best_params_dict.items():
-        if count < 10:
-            print(f"  {k:<10}: {v:.6g}")
+        if count < 10: print(f"  {k:<10}: {v:.6g}")
         count += 1
-    if count >= 10: print("  ... (其余省略)")
+    if count >= 10: print("  ...")
 
-    # 3. 读取模板
+    # 读取并替换模型
     raw_model_content = Path(MODEL_CARD_PATH).read_text(encoding='utf-8', errors='ignore')
-
-    # 4. 执行替换 (Patch)
     final_content = raw_model_content
 
-    # A. 替换参数
     for key, val in best_params_dict.items():
-        # 正则替换 "key = value" 或 "key=value"
-        # 使用 \b 确保全字匹配，避免把 vth0 替换到 dvth0 里
         pattern = re.compile(fr"(\b{key}\b\s*=\s*)(['\"]?[\d\.\+\-eE]+['\"]?)", re.IGNORECASE)
         if pattern.search(final_content):
             final_content = pattern.sub(fr"\g<1>{val:.6g}", final_content)
 
-    # B. 针对 capmod 的特殊补丁 (如果需要)
-    # 通常 BSIM4 做 CV 拟合需要 capmod=2 或 3
     if re.search(r"\bcapmod\s*=\s*0", final_content, re.IGNORECASE):
-        # 如果你的模板默认是 0，这里可以强行改为 2 或 3
-        # final_content = re.sub(r"(\bcapmod\s*=\s*)0", r"\g<1>3", final_content, flags=re.IGNORECASE)
         pass
 
-        # 5. 保存
     output_path = Path("final_best_model.l")
     output_path.write_text(final_content, encoding='utf-8')
-
-    print(f"\n✅ 最佳模型已保存至: {output_path.resolve()}")
-    print("🚀 你现在可以用这个 .l 文件去 HSpice 跑验证了！")
-
+    print(f"\n✅ Model Saved: {output_path.resolve()}")
+    # 调试代码
+    if key == "toxe":
+        if pattern.search(final_content):
+            print(f"✅ 成功找到并替换了 toxe -> {val}")
+        else:
+            print(f"❌ 警告：在文件中没找到 toxe！请检查拼写或正则。")
 
 if __name__ == "__main__":
     main()

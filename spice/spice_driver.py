@@ -54,12 +54,52 @@ class SpiceDriver:
         return clamped_params
 
     def _vector_to_dict(self, vector):
-        """将 Tensor/Array 转为 {'vth0':0.5, ...}"""
+        """
+        [关键修复] 将 GP 的归一化向量 [0, 1] 映射回 物理参数范围
+        """
+        # 1. 提取归一化数值 (0~1)
         if torch.is_tensor(vector):
-            vals = vector.detach().cpu().numpy().flatten()
+            norm_vals = vector.detach().cpu().numpy().flatten()
         else:
-            vals = np.array(vector).flatten()
-        return dict(zip(PARAM_NAMES, vals)) #键值对变成字典
+            norm_vals = np.array(vector).flatten()
+
+        # 2. 准备物理边界 (与 PARAM_NAMES 顺序必须严格一致！)
+        # 建议在 __init__ 里缓存这就不用每次都算，但写在这里最安全
+        lbs = []
+        ubs = []
+
+        # 这里的 PARAM_NAMES 必须是你定义参数名的那个列表
+        # 假设 self.config 或者 PARAM_BOUNDS_DICT 能取到范围
+        from config.device_setup import PARAM_BOUNDS_DICT
+
+        # 辅助函数：找边界
+        def get_bounds(key):
+            # 先找扁平的
+            if key in PARAM_BOUNDS_DICT:
+                val = PARAM_BOUNDS_DICT[key]
+                if isinstance(val, (list, tuple)) and len(val) == 2:
+                    return val
+            # 再找嵌套的 (large, small...)
+            for mod_k, mod_v in PARAM_BOUNDS_DICT.items():
+                if isinstance(mod_v, dict) and key in mod_v:
+                    return mod_v[key]
+            # 找不到就默认 0~1 (防止报错)
+            return (0.0, 1.0)
+
+        for name in PARAM_NAMES:
+            l, u = get_bounds(name)
+            lbs.append(l)
+            ubs.append(u)
+
+        lbs = np.array(lbs)
+        ubs = np.array(ubs)
+
+        # 3. 反归一化 (Denormalization) 核心公式
+        # Physical = L + Norm * (U - L)
+        phys_vals = lbs + norm_vals * (ubs - lbs)
+
+        # 4. 打包返回
+        return dict(zip(PARAM_NAMES, phys_vals))
 
     '''
     def run_multidelity(self, params_vector, fidelity='high'):
@@ -124,7 +164,7 @@ class SpiceDriver:
         # ====================================================
         # 看看 vth0 和 tox 是不是一直在变？还是卡死在边界了？
         print(
-            f"\n🔍 [Step Check] Params: Vth0={base_params.get('vth0', 0):.4f}, Toxe={base_params.get('toxe', 0):.3e}, U0={base_params.get('u0', 0):.4f}")
+            f"\n🔍 [Step Check] Params: Vth0={base_params.get('vth0', 0):.4f}, Toxe={base_params.get('toxe', 0):.3e}, U0={base_params.get('u0', 0):.4f}, UA={base_params.get('ua', 0):.3e}, UB={base_params.get('ub', 0):.3e}")
 
         # 定义任务
         if fidelity == 'low':
@@ -193,6 +233,7 @@ class SpiceDriver:
             return {'loss': total_loss, 'features': feature_cache}
         else:
             return total_loss
+
 
 
     def _verify_data_alignment(self, sim_df, meas_df, geo_key):
@@ -303,32 +344,76 @@ class SpiceDriver:
             y_sim = merged[sim_col_name].values
 
         # --- C. 计算 Loss (保持不变) ---
+        # --- C. 计算 Loss (修改版) ---
         if is_cv:
+            # CV 部分保持不变，这部分逻辑是健康的 (NRMSE)
+            # 结果通常在 5.0 ~ 50.0 之间
             val_meas = np.abs(y_meas) * 1e12
             val_sim = np.abs(y_sim) * 1e12
-            meas_range = np.max(val_meas) - np.min(val_meas) + 1e-6
+            # 防止分母为 0
+            meas_range = np.max(val_meas) - np.min(val_meas)
+            if meas_range < 1e-9: meas_range = 1e-9
+
             rmse = np.sqrt(np.mean((val_sim - val_meas) ** 2))
             return (rmse / meas_range) * 100.0
+
         else:
-            eps = 1e-15
+            # =========================================================
+            # [IV 核心修复]
+            # 放弃无界的百分比误差，改用 Log 误差 + 归一化误差
+            # =========================================================
+
+            # 1. 预处理：防止 log(0) 和 负数
+            eps = 1e-18  # 极小值
             val_meas = np.abs(y_meas) + eps
             val_sim = np.abs(y_sim) + eps
 
-            thresh = 1e-8
-            mask_valid = val_meas > thresh
-
-            rms_pct = 0.0
-            if np.sum(mask_valid) > 0:
-                rel_diff = (val_sim[mask_valid] - val_meas[mask_valid]) / val_meas[mask_valid]
-                rms_pct = np.sqrt(np.mean(rel_diff ** 2)) * 100.0
-
+            # ---------------------------------------------------------
+            # Metric A: RMSLE (对数均方根误差) - 这里的王者
+            # ---------------------------------------------------------
+            # 物理意义：关注数量级的匹配，而不是数值。
+            # 1 个数量级的误差 (比如 1e-9 vs 1e-8) -> log_diff = 1.0
+            # 结果范围：通常在 0.05 (极好) 到 2.0 (极差) 之间
             log_diff = np.log10(val_sim) - np.log10(val_meas)
-            log_rms = np.sqrt(np.mean(log_diff ** 2))
+            rmse_log = np.sqrt(np.mean(log_diff ** 2))
 
-            total_loss = rms_pct + (log_rms * 10.0)
+            # 将 Log 误差放大，使其数值量级与 CV Loss (0~100) 相当
+            # 建议系数: 20.0 ~ 50.0
+            # 如果 rmse_log = 1.0 (平均差1个数量级)，得分就是 40 分
+            score_log = rmse_log * 40.0
+
+            # ---------------------------------------------------------
+            # Metric B: 软限制的相对误差 (Soft-Clipped MAPE)
+            # ---------------------------------------------------------
+            # 目的：确保线性区 (On-Current) 也能拟合准，但绝不爆炸
+            # 逻辑：如果是 1000% 的误差，我只记作 200% (2.0)，不让它变成 1000.0
+
+            # 选取较大的值作为分母，可以天然抑制过大的倍数误差
+            # 或者直接硬截断
+            rel_diff = np.abs(val_sim - val_meas) / (val_meas + 1e-9)
+
+            # [关键] 截断！任何点的误差最多算 5 倍 (500%)
+            # 这样即使 Short Channel 漏电差 100 倍，这里的贡献也被锁死在 5.0
+            rel_diff_clipped = np.clip(rel_diff, 0, 5.0)
+
+            # 算出平均百分比误差 (0 ~ 5.0)
+            mean_rel_err = np.mean(rel_diff_clipped)
+
+            # 放大系数，使其对齐到 0~100 量级
+            # mean_rel_err = 0.1 (10%误差) -> score = 2.0
+            score_lin = mean_rel_err * 20.0
+
+            # ---------------------------------------------------------
+            # 总分合成
+            # ---------------------------------------------------------
+            # Log 误差占主导 (70%)，线性误差辅助 (30%)
+            # 这样 Short Channel 的巨大漏电只会贡献固定的罚分，不会变成天文数字
+            total_loss = score_log + score_lin
+
+            # 如果需要 debug，可以打印看看量级是否平衡
+            # print(f"LogScore: {score_log:.2f}, LinScore: {score_lin:.2f}")
 
             return total_loss
-
 
 
 

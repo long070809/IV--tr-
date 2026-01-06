@@ -31,8 +31,10 @@ USE_GATEKEEPER = True        # 门神筛选 (物理约束拦截)
 # ================= 2. 运行参数 =================
 N_TRUST_REGIONS = 4          # 信赖域数量 (TuRBO-m 的 m)
 BATCH_SIZE = 8               # 并行 Batch 大小
-N_INIT = 84                  # 初始采样点数量 (通常是维度的 2~3 倍)
-MAX_EVALS = 50             # 总迭代次数预算
+N_INIT = 100                  # 初始采样点数量 (通常是维度的 2~3 倍)
+MAX_EVALS = 500             # 总迭代次数预算
+#$$\text{总轮次 (Total Iterations)} \approx \frac{\text{总预算 (MAX\_EVALS)} - \text{初始点 (N\_INIT)}}{\text{每批数量 (BATCH\_SIZE)}}$$
+
 
 # ================= 3. 物理参数边界 (自动转换) =================
 PARAM_DIM = len(PARAM_NAMES)
