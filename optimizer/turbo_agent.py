@@ -93,6 +93,59 @@ class TurboAgent:
         self.sdr_ub = ub_norm
         print(f"🔒 [SDR] 搜索空间已缩减/更新。")
 
+    def calculate_anisotropic_weights(self, lengthscales, gp_model, train_x):
+        """
+        方案 1 改良版：EMA + 敏感度倒数 + 均值归一化 + 不确定性门控
+        """
+        # 1. 计算敏感度 (Sensitivity)
+        # Lengthscale 越小，说明越敏感，Score 越大
+        sensitivity = 1.0 / (lengthscales + 1e-6)
+
+        # 2. EMA 平滑 (避震器)
+        if not hasattr(self, 'ema_sensitivity'):
+            # 如果是第一次运行，直接赋值
+            self.ema_sensitivity = sensitivity
+        else:
+            # 0.8 沿用历史，0.2 听取当前
+            self.ema_sensitivity = 0.8 * self.ema_sensitivity + 0.2 * sensitivity
+
+        # 3. 归一化 (关键修正！)
+        # 用均值归一化，让权重的平均值为 1.0
+        tau = 1.0
+        raw_weights = self.ema_sensitivity / self.ema_sensitivity.mean()
+
+        # 应用温度
+        weights = raw_weights.pow(1.0 / tau)
+
+        # 再次归一化
+        weights = weights / weights.mean()
+
+        # 4. 限幅 (Clamping)
+        weights = torch.clamp(weights, min=0.1, max=10.0)
+
+        # 5. 置信度门控 (Confidence Gating)
+        # 只有当 gp_model 和 train_x 传入时才计算
+        if gp_model is not None and train_x is not None:
+            with torch.no_grad():
+                posterior = gp_model.posterior(train_x)
+                # 计算平均标准差 (不确定性)
+                avg_std = posterior.variance.sqrt().mean().item()
+
+            # 如果不确定性很高 (比如 > 0.2)，强行把权重拉回 1.0 (各向同性)
+            uncertainty_threshold = 0.2
+            if avg_std > uncertainty_threshold:
+                # 线性过渡
+                alpha = min(1.0, (avg_std - 0.05) / 0.15)
+                # 融合：(1-a)*Warping + a*Identity
+                weights = (1 - alpha) * weights + alpha * torch.ones_like(weights)
+                # print(f"🛡️ [Gating] High Uncertainty ({avg_std:.3f}), damping weights...")
+
+        return weights
+
+
+
+
+
     def step(self):
         # 1. 拟合 GP
         # 🕵️‍♂️ [Debug] 检查训练数据的分布
@@ -125,8 +178,15 @@ class TurboAgent:
 
             # [改动点] 增加平方项 (pow 2.0)，让大的更大，小的更小！
             # 这样 Vth0 (ls小) 会被压得更扁，Tox (ls大) 会被拉得更长
+            '''
             weights = (lengthscales / lengthscales.mean()).pow(2.0)
-
+            weights = torch.clamp(weights, min=0.1, max=10.0) #加入限幅
+            '''
+            if model is not None:
+                weights = self.calculate_anisotropic_weights(lengthscales, model, self.train_X)
+            else:
+            # 如果还没有模型 (第一轮)，就用全 1 权重
+                weights = torch.ones(self.dim, device=DEVICE)
             # 计算信赖域边界
             tr_lb = tr.center - (tr.length * weights) / 2.0
             tr_ub = tr.center + (tr.length * weights) / 2.0
