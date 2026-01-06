@@ -54,6 +54,7 @@ class TurboAgent:
         # 默认是全空间 [0.0, 1.0]
         self.sdr_lb = torch.zeros(PARAM_DIM, dtype=DTYPE, device=DEVICE)
         self.sdr_ub = torch.ones(PARAM_DIM, dtype=DTYPE, device=DEVICE)
+        self.grad_ema = None
 
     def init_samples(self):
         """LHS 初始化"""
@@ -92,6 +93,69 @@ class TurboAgent:
         self.sdr_lb = lb_norm
         self.sdr_ub = ub_norm
         print(f"🔒 [SDR] 搜索空间已缩减/更新。")
+
+        # =================================================================
+        # 🆕 [方案 2] 基于局部梯度的信赖域塑形 (Teacher's Choice)
+        # =================================================================
+
+    def calculate_gradient_weights(self, gp_model, tr_center):
+        """
+        计算 GP 后验均值在当前中心点的梯度，作为敏感度指标。
+        逻辑：梯度越大 -> 越敏感 -> 信赖域应该越小 (Weights 越小)
+        """
+        # 1. 准备求导张量
+        # 必须 clone() 并 detach()，因为 tr_center 来自以前的计算图
+        # requires_grad_(True) 开启 PyTorch 的自动求导引擎
+        # 确保输入有 batch 维度 (1, D)
+        x_center = tr_center.clone().detach().to(gp_model.train_inputs[0].device).unsqueeze(0)
+        x_center.requires_grad_(True)
+
+        # 2. 前向传播：计算 GP 预测均值
+        posterior = gp_model.posterior(x_center)
+        mean = posterior.mean  # Shape: (1, 1)
+
+        # 3. 反向传播：求梯度 (dMean / dX)
+        # 我们需要知道输入变动一点点，预测值变动多少
+        # sum() 是为了把 (1,1) 变成标量以便 backward，数学上等价
+        mean.sum().backward()
+
+        # 4. 提取梯度 (即敏感度)
+        # 取绝对值，我们只关心变化幅度，不关心方向
+        grads = x_center.grad.squeeze().abs()  # Shape: (D,)
+
+        # --- 梯度处理与平滑 ---
+
+        # 处理零梯度 (防止除以零)
+        grads = torch.clamp(grads, min=1e-9)
+
+        # 5. EMA 平滑 (避震器) - 必不可少！
+        # 梯度往往比 lengthscale 更有噪声，必须平滑
+        if not hasattr(self, 'grad_ema') or self.grad_ema is None:
+            self.grad_ema = grads
+        else:
+            # 0.8 历史, 0.2 当前 (可以根据噪声情况调整)
+            self.grad_ema = 0.8 * self.grad_ema.to(grads.device) + 0.2 * grads
+
+        # 6. 计算权重 (Weights)
+        # 核心逻辑：梯度大(陡峭) -> 步长要小 -> Weight 要小
+        # 所以 Weight 应该与 梯度 成反比
+        raw_weights = 1.0 / (self.grad_ema + 1e-9)
+
+        # 7. 归一化
+        # 让权重的均值为 1.0，保证信赖域总体积不变
+        weights = raw_weights / raw_weights.mean()
+
+        # 8. 应用温度系数 (可选，调节各向异性的强烈程度)
+        # tau = 1.0 (正常), tau < 1.0 (加剧差异)
+        tau = 1.0
+        weights = weights.pow(1.0 / tau)
+        weights = weights / weights.mean()  # 再次归一化
+
+        # 9. 限幅 (Clamping)
+        # 防止某个维度被压得过死 (min=0.05) 或 过于奔放 (max=20.0)
+        weights = torch.clamp(weights, min=0.05, max=20.0)
+
+        return weights
 
     def calculate_anisotropic_weights(self, lengthscales, gp_model, train_x):
         """
@@ -183,7 +247,8 @@ class TurboAgent:
             weights = torch.clamp(weights, min=0.1, max=10.0) #加入限幅
             '''
             if model is not None:
-                weights = self.calculate_anisotropic_weights(lengthscales, model, self.train_X)
+                #weights = self.calculate_anisotropic_weights(lengthscales, model, self.train_X)
+                weights = self.calculate_gradient_weights(lengthscales, model, self.train_X)
             else:
             # 如果还没有模型 (第一轮)，就用全 1 权重
                 weights = torch.ones(self.dim, device=DEVICE)
