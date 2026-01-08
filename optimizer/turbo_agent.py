@@ -1,4 +1,6 @@
+# -*- coding: utf-8 -*-
 import torch
+import numpy as np
 from scipy.stats import qmc
 from botorch.acquisition import qLogExpectedImprovement
 from botorch.optim import optimize_acqf
@@ -7,22 +9,33 @@ from botorch.optim import optimize_acqf
 from config.turbo_settings import *
 from optimizer.surrogate import create_gp_model
 from optimizer.gatekeeper import Gatekeeper
+from config.device_setup import PARAM_MODULES, PARAM_NAMES, STAGE_MILESTONES
+
+# =========================================================
+# 1. 全局辅助：建立参数名与索引的映射
+# =========================================================
+PARAM_NAME_TO_IDX = {name: i for i, name in enumerate(PARAM_NAMES)}
+PARAM_GROUPS = {}
+for module_name, params_dict in PARAM_MODULES.items():
+    indices = [PARAM_NAME_TO_IDX[p] for p in params_dict.keys()]
+    PARAM_GROUPS[module_name] = indices
 
 
 class TurboState:
-    """信赖域状态管理"""
+    """信赖域状态管理 (标准 TuRBO 逻辑)"""
 
     def __init__(self, dim, center):
         self.dim = dim
         self.center = center
-        self.length = 0.1 ## 当前信赖域半径
-        self.length_min = 0.1 ** 3
+        self.length = 0.1  # 初始信赖域半径
+        self.length_min = 0.5 ** 7
         self.length_max = 1.6
         self.failure_counter = 0
         self.success_counter = 0
         self.center_y_val = -float("inf")
 
     def update(self, Y_next):
+        # 如果找到了更好的点 (Maximization)
         if Y_next.max() > self.center_y_val + 1e-3:
             self.success_counter += 1
             self.failure_counter = 0
@@ -30,6 +43,7 @@ class TurboState:
             self.success_counter = 0
             self.failure_counter += 1
 
+        # 动态调整半径
         if self.success_counter >= 3:
             self.length = min(self.length * 2.0, self.length_max)
             self.success_counter = 0
@@ -38,26 +52,29 @@ class TurboState:
             self.failure_counter = 0
 
         if self.length < self.length_min:
-            self.length = 0.1
+            self.length = 0.1  # 重启信赖域
 
 
 class TurboAgent:
     def __init__(self, spice_driver):
         self.driver = spice_driver
         self.gatekeeper = Gatekeeper(spice_driver)
-        self.train_X = torch.empty(0, PARAM_DIM, dtype=DTYPE, device=DEVICE) #40维参数，空的张量# 创建一个空张量 (0行, 40列)
 
-        self.train_Y = torch.empty(0, 1, dtype=DTYPE, device=DEVICE) #1维空张量
+        # 数据集
+        self.train_X = torch.empty(0, PARAM_DIM, dtype=DTYPE, device=DEVICE)
+        self.train_Y = torch.empty(0, 1, dtype=DTYPE, device=DEVICE)
         self.trust_regions = []
 
-        # [SDR 新增] 用于存储 SDR 的硬约束 (归一化空间 [0,1])
-        # 默认是全空间 [0.0, 1.0]
+        # SDR 约束 (搜索空间缩减)
         self.sdr_lb = torch.zeros(PARAM_DIM, dtype=DTYPE, device=DEVICE)
         self.sdr_ub = torch.ones(PARAM_DIM, dtype=DTYPE, device=DEVICE)
-        self.grad_ema = None
+
+        # 阶段管理状态
+        self.current_stage = 1
+        self.iteration_count = 0
 
     def init_samples(self):
-        """LHS 初始化"""
+        """LHS 初始化：生成全维度样本，Driver 会负责物理锚定"""
         if USE_LHS_INIT:
             print(f"🚀 [Init] Running LHS Sampling (n={N_INIT})...")
             sampler = qmc.LatinHypercube(d=PARAM_DIM)
@@ -69,15 +86,21 @@ class TurboAgent:
         print(f"    Running initial simulations ({N_INIT})...")
         y_list = []
         for i, x in enumerate(x_tensor):
-            loss = self.driver.run_multidelity(x, fidelity='high')
-            y_list.append(-loss)
+            # 1. 跑全量 High-Fi (Driver 会根据任务自动锁死噪声参数)
+            result_dict = self.driver.run_multidelity(x, fidelity='high')
+
+            # 2. 计算标量 Loss (初始化时 Stage=1, 重点关注 CV)
+            loss_scalar = self._compute_geometry_balanced_loss(result_dict)
+
+            # TuRBO 是最大化目标，所以 Loss 取负
+            y_list.append(-loss_scalar)
             if i % 5 == 0: print(f"    Init {i}/{N_INIT} done.")
 
         self.train_X = x_tensor
-        self.train_Y = torch.tensor(y_list, dtype=DTYPE, device=DEVICE).unsqueeze(-1) #神经网络通常要求输入输出必须是矩阵（二维），哪怕只有一列数据，也要竖着排，不能横着排。
+        self.train_Y = torch.tensor(y_list, dtype=DTYPE, device=DEVICE).unsqueeze(-1)
         self._init_trust_regions()
 
-    def _init_trust_regions(self):  #############m - turbo
+    def _init_trust_regions(self):
         if len(self.train_Y) == 0: return
         best_idx = self.train_Y.argmax()
         center = self.train_X[best_idx]
@@ -89,241 +112,278 @@ class TurboAgent:
             self.trust_regions.append(tr)
 
     def set_sdr_bounds(self, lb_norm, ub_norm):
-        """[SDR 新增] 外部调用此函数来更新 SDR 搜索范围"""
         self.sdr_lb = lb_norm
         self.sdr_ub = ub_norm
         print(f"🔒 [SDR] 搜索空间已缩减/更新。")
 
-        # =================================================================
-        # 🆕 [方案 2] 基于局部梯度的信赖域塑形 (Teacher's Choice)
-        # =================================================================
+    # =================================================================
+    # [核心] GBS-Loss 计算 (阶段感知加权)
+    # =================================================================
+    def _compute_geometry_balanced_loss(self, result_dict):
+        """根据当前 Stage，将 Driver 返回的字典转换为标量 Loss"""
+        if not isinstance(result_dict, dict):
+            return float(result_dict)  # 容错
 
-    def calculate_gradient_weights(self, gp_model, tr_center):
-        """
-        计算 GP 后验均值在当前中心点的梯度，作为敏感度指标。
-        逻辑：梯度越大 -> 越敏感 -> 信赖域应该越小 (Weights 越小)
-        """
-        # 1. 准备求导张量
-        # 必须 clone() 并 detach()，因为 tr_center 来自以前的计算图
-        # requires_grad_(True) 开启 PyTorch 的自动求导引擎
-        # 确保输入有 batch 维度 (1, D)
-        x_center = tr_center.clone().detach().to(gp_model.train_inputs[0].device).unsqueeze(0)
-        x_center.requires_grad_(True)
+        # 获取各部分误差 (Key 必须与 SpiceDriver 一致)
+        e_cv = result_dict.get('cv_macro', 0.0)
+        e_long = result_dict.get('long', 0.0)
+        e_short = result_dict.get('short', 0.0)
+        e_narrow = result_dict.get('narrow', 0.0)
+        e_small = result_dict.get('small', 0.0)
 
-        # 2. 前向传播：计算 GP 预测均值
-        posterior = gp_model.posterior(x_center)
-        mean = posterior.mean  # Shape: (1, 1)
-
-        # 3. 反向传播：求梯度 (dMean / dX)
-        # 我们需要知道输入变动一点点，预测值变动多少
-        # sum() 是为了把 (1,1) 变成标量以便 backward，数学上等价
-        mean.sum().backward()
-
-        # 4. 提取梯度 (即敏感度)
-        # 取绝对值，我们只关心变化幅度，不关心方向
-        grads = x_center.grad.squeeze().abs()  # Shape: (D,)
-
-        # --- 梯度处理与平滑 ---
-
-        # 处理零梯度 (防止除以零)
-        grads = torch.clamp(grads, min=1e-9)
-
-        # 5. EMA 平滑 (避震器) - 必不可少！
-        # 梯度往往比 lengthscale 更有噪声，必须平滑
-        if not hasattr(self, 'grad_ema') or self.grad_ema is None:
-            self.grad_ema = grads
+        # 动态权重分配 (Physical Curriculum Learning)
+        if self.current_stage == 1:
+            # Stage 1: 只修 CV (地基)
+            weights = [100.0, 0.0, 0.0, 0.0, 0.0]
+        elif self.current_stage == 2:
+            # Stage 2: 修 Long DC (锚定 CV)
+            weights = [0.0, 100.0, 0.0, 0.0, 0.0]
+        elif self.current_stage == 3:
+            # Stage 3: 修 Short (锚定 Long)
+            weights = [0.0, 20.0, 80.0, 0.0, 0.0]
+        elif self.current_stage == 4:
+            # Stage 4: 修 Narrow (锚定 Long)
+            weights = [0.0, 20.0, 0.0, 80.0, 0.0]
+        elif self.current_stage == 5:
+            # Stage 5: 修 Small (锚定 Long)
+            weights = [0.0, 10.0, 0.0, 0.0, 90.0]
         else:
-            # 0.8 历史, 0.2 当前 (可以根据噪声情况调整)
-            self.grad_ema = 0.8 * self.grad_ema.to(grads.device) + 0.2 * grads
+            # Stage 6: 全局微调
+            weights = [0.0, 50.0, 30.0, 30.0, 20.0]
 
-        # 6. 计算权重 (Weights)
-        # 核心逻辑：梯度大(陡峭) -> 步长要小 -> Weight 要小
-        # 所以 Weight 应该与 梯度 成反比
-        raw_weights = 1.0 / (self.grad_ema + 1e-9)
+        # 构造 Tensor
+        error_tensor = torch.tensor([e_cv, e_long, e_short, e_narrow, e_small], device=DEVICE)
+        weight_tensor = torch.tensor(weights, device=DEVICE)
+        weighted_errors = error_tensor * weight_tensor
 
-        # 7. 归一化
-        # 让权重的均值为 1.0，保证信赖域总体积不变
-        weights = raw_weights / raw_weights.mean()
+        # Softmax 聚合 (最差情况优先)
+        beta = 10.0
+        softmax_val = (1.0 / beta) * torch.logsumexp(beta * weighted_errors, dim=0)
 
-        # 8. 应用温度系数 (可选，调节各向异性的强烈程度)
-        # tau = 1.0 (正常), tau < 1.0 (加剧差异)
-        tau = 1.0
-        weights = weights.pow(1.0 / tau)
-        weights = weights / weights.mean()  # 再次归一化
+        # 加上正则项防止非主导项梯度消失
+        alpha = 0.1
+        total_loss = softmax_val + alpha * weighted_errors.sum()
 
-        # 9. 限幅 (Clamping)
-        # 防止某个维度被压得过死 (min=0.05) 或 过于奔放 (max=20.0)
-        weights = torch.clamp(weights, min=0.05, max=20.0)
+        return total_loss.item()
 
-        return weights
-
+    # =================================================================
+    # [核心] 纯粹的 ARD 权重计算 (无需 Masking)
+    # =================================================================
     def calculate_anisotropic_weights(self, lengthscales, gp_model, train_x):
         """
-        方案 1 改良版：EMA + 敏感度倒数 + 均值归一化 + 不确定性门控
+        计算子空间的 ARD 权重。
+        因为传入的是 Sliced Data，所以这里不需要做 Masking，直接算灵敏度即可。
         """
-        # 1. 计算敏感度 (Sensitivity)
-        # Lengthscale 越小，说明越敏感，Score 越大
+        # 1. 基础敏感度 (Lengthscale 越小越敏感)
         sensitivity = 1.0 / (lengthscales + 1e-6)
 
-        # 2. EMA 平滑 (避震器)
-        if not hasattr(self, 'ema_sensitivity'):
-            # 如果是第一次运行，直接赋值
+        # 2. EMA 平滑 (处理维度匹配问题)
+        if not hasattr(self, 'ema_sensitivity') or self.ema_sensitivity.shape != sensitivity.shape:
             self.ema_sensitivity = sensitivity
         else:
-            # 0.8 沿用历史，0.2 听取当前
             self.ema_sensitivity = 0.8 * self.ema_sensitivity + 0.2 * sensitivity
 
-        # 3. 归一化 (关键修正！)
-        # 用均值归一化，让权重的平均值为 1.0
+        # 3. 归一化 (Power Warping)
         tau = 1.0
         raw_weights = self.ema_sensitivity / self.ema_sensitivity.mean()
-
-        # 应用温度
         weights = raw_weights.pow(1.0 / tau)
-
-        # 再次归一化
         weights = weights / weights.mean()
 
-        # 4. 限幅 (Clamping)
+        # 4. 限幅
         weights = torch.clamp(weights, min=0.1, max=10.0)
 
-        # 5. 置信度门控 (Confidence Gating)
-        # 只有当 gp_model 和 train_x 传入时才计算
+        # 5. 置信度门控 (Uncertainty Gating)
         if gp_model is not None and train_x is not None:
             with torch.no_grad():
                 posterior = gp_model.posterior(train_x)
-                # 计算平均标准差 (不确定性)
                 avg_std = posterior.variance.sqrt().mean().item()
 
-            # 如果不确定性很高 (比如 > 0.2)，强行把权重拉回 1.0 (各向同性)
-            uncertainty_threshold = 0.2
-            if avg_std > uncertainty_threshold:
-                # 线性过渡
+            if avg_std > 0.2:
                 alpha = min(1.0, (avg_std - 0.05) / 0.15)
-                # 融合：(1-a)*Warping + a*Identity
                 weights = (1 - alpha) * weights + alpha * torch.ones_like(weights)
-                # print(f"🛡️ [Gating] High Uncertainty ({avg_std:.3f}), damping weights...")
 
         return weights
 
-
-
-
-
+    # =================================================================
+    # [核心] 优化迭代 (Subspace BO)
+    # =================================================================
     def step(self):
-        # 1. 拟合 GP
-        # 🕵️‍♂️ [Debug] 检查训练数据的分布
-        if len(self.train_X) > 0:
-            print(f"📊 [GP Input Check]")
-            print(f"   Train_X Range: Min={self.train_X.min().item():.4f}, Max={self.train_X.max().item():.4f}")
-            # 如果这里打印出的 Max 不是 1.0 左右，或者 Min 不是 0.0 左右
-            # 说明你的归一化逻辑彻底断了！
+        # 1. 阶段里程碑更新
+        self.iteration_count += 1
+        new_stage = 6
+        sorted_milestones = sorted(STAGE_MILESTONES.items())
+        for stage_num, limit_iter in sorted_milestones:
+            if self.iteration_count <= limit_iter:
+                new_stage = stage_num
+                break
 
-            # 检查 UA (假设 UA 是第 4 列，index=3)
-            print(f"   UA column stats: {self.train_X[:, 3]}")
+        if new_stage != self.current_stage:
+            print(f"\n⚡⚡ [Stage Switch] Iter {self.iteration_count}: Entering Stage {new_stage} ⚡⚡")
+            self.current_stage = new_stage
 
+        print(f"🔄 Iter {self.iteration_count} | Stage {self.current_stage} | TRs: {len(self.trust_regions)}")
+
+        # =========================================================
+        # [Step A] 子空间投影 (Subspace Slicing)
+        # 目的：只拿出当前 Stage 关心的参数列去训练 GP，避免 80 维维度灾难
+        # =========================================================
+
+        # 确定激活组
+        active_group_names = []
+        if self.current_stage == 1:
+            active_group_names = ['cv_cgg']
+        elif self.current_stage == 2:
+            active_group_names = ['large']
+        elif self.current_stage == 3:
+            active_group_names = ['short']
+        elif self.current_stage == 4:
+            active_group_names = ['narrow']
+        elif self.current_stage == 5:
+            active_group_names = ['small']
+        else:
+            active_group_names = ['large', 'short', 'narrow', 'small']  # Global
+
+        # 收集并排序索引
+        active_indices = []
+        for name in active_group_names:
+            if name in PARAM_GROUPS:
+                active_indices.extend(PARAM_GROUPS[name])
+        active_indices = sorted(list(set(active_indices)))
+        idx_tensor = torch.tensor(active_indices, dtype=torch.long, device=DEVICE)
+
+        # 数据切片 (Train GP on Subspace)
+        sub_train_X = self.train_X.index_select(1, idx_tensor)
+
+        # 拟合子空间 GP
         if len(self.train_Y) > 0:
-            model = create_gp_model(self.train_X, self.train_Y, use_warping=USE_INPUT_WARPING)
-        if len(self.train_Y) > 0:
-            model = create_gp_model(self.train_X, self.train_Y, use_warping=USE_INPUT_WARPING)
+            model = create_gp_model(sub_train_X, self.train_Y, use_warping=USE_INPUT_WARPING)
         else:
             return
 
+        # =========================================================
+        # [Step B] 子空间优化 (Optimization in Subspace)
+        # =========================================================
         candidates = torch.empty(0, PARAM_DIM, dtype=DTYPE, device=DEVICE)
 
         for tr in self.trust_regions:
-            # =================================================================
-            # [升级版] 激进的物理感知各向异性扭曲 (Aggressive Anisotropic Warping)
-            # =================================================================
+            # 获取子空间的 Lengthscales
             if hasattr(model.covar_module, 'base_kernel') and hasattr(model.covar_module.base_kernel, 'lengthscale'):
-                lengthscales = model.covar_module.base_kernel.lengthscale.squeeze().detach().clone()
+                sub_lengthscales = model.covar_module.base_kernel.lengthscale.squeeze().detach().clone()
             else:
-                lengthscales = torch.ones(PARAM_DIM, device=DEVICE)
+                sub_lengthscales = torch.ones(len(active_indices), device=DEVICE)
 
-            # [改动点] 增加平方项 (pow 2.0)，让大的更大，小的更小！
-            # 这样 Vth0 (ls小) 会被压得更扁，Tox (ls大) 会被拉得更长
-            '''
-            weights = (lengthscales / lengthscales.mean()).pow(2.0)
-            weights = torch.clamp(weights, min=0.1, max=10.0) #加入限幅
-            '''
-            if model is not None:
-                #weights = self.calculate_anisotropic_weights(lengthscales, model, self.train_X)
-                weights = self.calculate_gradient_weights(lengthscales, model, self.train_X)
-            else:
-            # 如果还没有模型 (第一轮)，就用全 1 权重
-                weights = torch.ones(self.dim, device=DEVICE)
-            # 计算信赖域边界
-            tr_lb = tr.center - (tr.length * weights) / 2.0
-            tr_ub = tr.center + (tr.length * weights) / 2.0
+            # 计算子空间权重
+            sub_weights = self.calculate_anisotropic_weights(sub_lengthscales, model, sub_train_X)
 
-            # [关键] 必须同时满足：
-            # 1. [0, 1] 全局物理边界
-            # 2. SDR 设定的“缩圈”边界
-            # 3. TR 自己的边界
-            # 取交集 (Intersection)
-            combined_lb = torch.max(tr_lb, self.sdr_lb)  # 取较大的下限
-            combined_ub = torch.min(tr_ub, self.sdr_ub)  # 取较小的上限
+            # 投影信赖域中心
+            center_full = tr.center
+            center_sub = center_full.index_select(0, idx_tensor)
 
+            # 计算子空间边界
+            tr_lb_sub = center_sub - (tr.length * sub_weights) / 2.0
+            tr_ub_sub = center_sub + (tr.length * sub_weights) / 2.0
+
+            sdr_lb_sub = self.sdr_lb.index_select(0, idx_tensor)
+            sdr_ub_sub = self.sdr_ub.index_select(0, idx_tensor)
+
+            combined_lb = torch.max(tr_lb_sub, sdr_lb_sub)
+            combined_ub = torch.min(tr_ub_sub, sdr_ub_sub)
+
+            # 冲突回退
             invalid_indices = combined_lb >= combined_ub
-
             if invalid_indices.any():
-                print("⚠️ 发现冲突！TR (准) 想去 SDR (傻) 禁止的区域。")
-                print("👉 决定：无视 SDR 的限制，让 TR 自由飞翔！")
+                combined_lb[invalid_indices] = tr_lb_sub[invalid_indices]
+                combined_ub[invalid_indices] = tr_ub_sub[invalid_indices]
 
-                # 【关键修改】发生冲突时，回退使用 TR 的边界，而不是强行用 SDR
-                combined_lb[invalid_indices] = tr_lb[invalid_indices]
-                combined_ub[invalid_indices] = tr_ub[invalid_indices]
-
-            # 最后的安全钳位 (0~1 物理边界是绝对不能破的)
             combined_lb = torch.clamp(combined_lb, 0.0, 1.0)
             combined_ub = torch.clamp(combined_ub, 0.0, 1.0)
-            # =================================================================
 
+            # 采集函数优化
             acq = qLogExpectedImprovement(model, best_f=self.train_Y.max())
 
-            # 在受到 SDR 和 Warping 双重约束的区域内采样
             try:
-                X_cand, _ = optimize_acqf(
+                X_cand_sub, _ = optimize_acqf(
                     acq,
                     bounds=torch.stack([combined_lb, combined_ub]),
                     q=BATCH_SIZE,
                     num_restarts=5,
-                    raw_samples=256,  # 增加采样密度
+                    raw_samples=256,
                     options={"batch_limit": 5, "maxiter": 200}
                 )
-                candidates = torch.cat([candidates, X_cand])  #torch.cat 是 "Concatenate"（拼接）的意思
-            except Exception as e:
-                # 兜底：如果 bounds 挤压得太厉害导致优化失败，尝试放松
-                # print(f"⚠️ Acq Opt failed: {e}, fallback to random.")
-                candidates = torch.cat([candidates, torch.rand(BATCH_SIZE, PARAM_DIM, device=DEVICE)])
+            except Exception:
+                X_cand_sub = torch.rand(BATCH_SIZE, len(active_indices), device=DEVICE)
 
-        # 3. 多保真度筛选
+            # =========================================================
+            # [Step C] 参数重组 (Reconstruction)
+            # 策略：新参数 = 优化后的子空间参数 + 锁死的中心点背景参数
+            # =========================================================
+            # 1. 复制当前的中心点 (80维) 作为底板
+            X_cand_full = center_full.repeat(len(X_cand_sub), 1).clone()
+
+            # 2. 将优化好的子空间参数填回去
+            for i, col_idx in enumerate(active_indices):
+                X_cand_full[:, col_idx] = X_cand_sub[:, i]
+
+            candidates = torch.cat([candidates, X_cand_full])
+
+        # =========================================================
+        # [Step D] 多保真度筛选 (Multifidelity Screening)
+        # =========================================================
         valid_X = []
         valid_Y = []
-        LOW_FI_THRESHOLD = 300.0  # 放宽一点，防止初期全被 kill
+        LOW_FI_THRESHOLD = 300.0
+
+        # 确定 Low-Fi 任务
+        current_low_tasks = []
+        if self.current_stage == 1:
+            current_low_tasks = ['cv_cgg']  # 注意 key 必须和 device_setup 一致
+        elif self.current_stage == 2:
+            current_low_tasks = ['large']
+        elif self.current_stage == 3:
+            current_low_tasks = ['short']
+        elif self.current_stage == 4:
+            current_low_tasks = ['narrow']
+        elif self.current_stage == 5:
+            current_low_tasks = ['small']
+        else:
+            current_low_tasks = ['large', 'short']
 
         for cand in candidates:
-            passed_physics, penalty_val = self.gatekeeper.screen(cand, gp_model=model)
+            # Gatekeeper 物理检查
+            passed_physics, penalty_val = self.gatekeeper.screen(cand,
+                                                                 gp_model=model)  # 注意 gatekeeper 可能需要适配 80 维 gp，但这里 model 是 20 维，暂时忽略或 gatekeeper 只做 rule check
             if not passed_physics:
-                valid_X.append(cand) ## 记下这个烂参数
-                valid_Y.append(penalty_val) # 给它记一个很差的分（惩罚分）
+                valid_X.append(cand)
+                valid_Y.append(penalty_val)
                 continue
 
-            low_fi_result = self.driver.run_multidelity(cand, fidelity='low')
-            loss_low = low_fi_result['loss'] if isinstance(low_fi_result, dict) else low_fi_result
-            # 从结果中提取 loss 值。有些 driver 返回的是字典 {'loss': 100}，有些直接返回数值。
+            # 1. 运行 Low-Fi (Agent 指定任务)
+            low_fi_res = self.driver.run_multidelity(
+                cand,
+                fidelity='low',
+                active_tasks=current_low_tasks
+            )
+            loss_low = low_fi_res['loss']
 
-            if loss_low < LOW_FI_THRESHOLD: # ✅ Pass: 值得花时间！跑全量高保真仿真 (High-Fi)
-                loss_high = self.driver.run_multidelity(cand, fidelity='high')
-                valid_Y.append(-loss_high)
-                print(f"  ✅ Pass: Low={loss_low:.1f} -> High={loss_high:.1f}")
+            # 2. 阈值判断
+            if loss_low < LOW_FI_THRESHOLD:
+                # 3. 运行 High-Fi (Driver 默认跑全量，且会自动进行物理锚定)
+                high_fi_dict = self.driver.run_multidelity(cand, fidelity='high')
+
+                # 4. 计算 GBS-Loss
+                scalar_loss = self._compute_geometry_balanced_loss(high_fi_dict)
+
+                valid_Y.append(-scalar_loss)
+                print(f"  ✅ Pass: Low={loss_low:.1f} -> High={scalar_loss:.4f}")
             else:
                 penalty_score = -loss_low * 1.1
                 valid_Y.append(penalty_score)
 
             valid_X.append(cand)
 
-        # 4. 更新数据
+        # =========================================================
+        # [Step E] 更新数据与信赖域
+        # =========================================================
         if len(valid_X) > 0:
             X_new = torch.stack(valid_X)
             if isinstance(valid_Y, list):

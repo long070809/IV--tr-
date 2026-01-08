@@ -2,6 +2,7 @@
 import numpy as np
 from .device_setup import DEVICE_TYPE
 
+#引用文章16，做了一个类，防止vth出现问题以及软约束防止跨导出问题
 class PhysicalConstraints:
     @staticmethod
     def check_hard_constraints(params_dict):
