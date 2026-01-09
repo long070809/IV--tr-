@@ -29,9 +29,9 @@ USE_TURBO_M = True           # TuRBO-m 多信赖域机制
 USE_GATEKEEPER = True        # 门神筛选 (物理约束拦截)
 
 # ================= 2. 运行参数 =================
-N_TRUST_REGIONS = 4          # 信赖域数量 (TuRBO-m 的 m)
-BATCH_SIZE = 8               # 并行 Batch 大小
-N_INIT = 100                  # 初始采样点数量 (通常是维度的 2~3 倍)
+N_TRUST_REGIONS = 1         # 信赖域数量 (TuRBO-m 的 m)
+BATCH_SIZE = 1               # 并行 Batch 大小
+N_INIT = 40                  # 初始采样点数量 (通常是维度的 2~3 倍)
 MAX_EVALS = 500             # 总迭代次数预算
 #$$\text{总轮次 (Total Iterations)} \approx \frac{\text{总预算 (MAX\_EVALS)} - \text{初始点 (N\_INIT)}}{\text{每批数量 (BATCH\_SIZE)}}$$
 
@@ -66,3 +66,24 @@ GATEKEEPER_UNCERTAINTY_TH = 0.5
 
 # 软约束违规时的基础惩罚分 (防止 Loss 变成 NaN)
 SOFT_CONSTRAINT_PENALTY = 1000.0
+
+STAGE_THRESHOLDS = {
+    1: 3.0,    # Stage 1 (CV) 目标: 误差 < 5%
+    2: 3.0,   # Stage 2 (Long) 目标: 误差 < 10 (IV Loss 包含了 Log+Linear, 数值较大)
+    3: 15.0,   # Stage 3 (Short)
+    4: 15.0,   # Stage 4 (Narrow)
+    5: 20.0,   # Stage 5 (Small)
+    6: 15.0    # Stage 6 (Global)
+}
+
+# [修改] 阶段强制切换红线 (Hard Stop)
+# 原来的 STAGE_MILESTONES 现在的含义变成：
+# "如果到了这个轮次还没达标，也强制踢到下一关"
+STAGE_MAX_ITERS = {
+    1: 10,    # 稍微放宽一点上限
+    2: 100,
+    3: 300,
+    4: 400,
+    5: 500,
+    6: 700
+}

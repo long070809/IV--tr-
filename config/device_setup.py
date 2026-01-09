@@ -15,7 +15,7 @@ PARAM_MODULES = {
     # Module 1: Large Size (长沟道 & 大尺寸)
     # 基础 Vth, 迁移率, 输出特性, CV 参数
     # -----------------------------------------------------
-    'cv_cgg': {
+    'cv_macro': {
         # --- 核心形状控制 ---
         # moin: Coefficient for gate-bias dependent surface potential
         # Nom: 5.0
@@ -31,7 +31,7 @@ PARAM_MODULES = {
         'vth0': (0.376, 1.128),
     },
 
-    'large': {
+    'long': {
         # --- DC Vth ---
         'vth0': (0.376, 1.128),  # Nom: 0.752
         'k1': (0.448, 1.343),  # Nom: 0.895
@@ -117,11 +117,11 @@ DEVICE_TYPE = 'nmos'
 
 # ================= 4. 几何尺寸定义 =================
 GEOMETRIES = {
-    'long': {'W': 20e-6, 'L': 20e-6, 'weight': 10},
+    'long': {'W': 20e-6, 'L': 20e-6, 'weight': 2},
     'short': {'W': 20e-6, 'L': 0.6e-6, 'weight': 1.5},
     'narrow': {'W': 0.22e-6, 'L': 20e-6, 'weight': 1.0},
     'small': {'W': 0.22e-6, 'L': 0.6e-6, 'weight': 1.0},
-    'cv_macro': {'W': 1000e-6, 'L': 10e-6, 'nf': 100, 'weight': 10}
+    'cv_macro': {'W': 1000e-6, 'L': 10e-6, 'nf': 100, 'weight': 2}
 }
 
 # ================= 5. 测量文件路径 =================
@@ -135,6 +135,7 @@ MEAS_FILES = {
 
 # ================= 6. 阶段里程碑 =================
 # [Fix] 增加了逗号，防止 SyntaxError
+'''
 STAGE_MILESTONES = {
     1: 30,    # 0-30轮: 修CV
     2: 60,    # 31-60轮: 专注修地基 (长沟道)
@@ -142,4 +143,25 @@ STAGE_MILESTONES = {
     4: 120,   # 91-120轮: 专注窄沟道
     5: 150,   # 121-150轮: 专注小尺寸
     6: 300    # 151+轮: 全局
+}
+'''
+STAGE_THRESHOLDS = {
+    1: 5.0,    # Stage 1 (CV) 目标: 误差 < 5%
+    2: 10.0,   # Stage 2 (Long) 目标: 误差 < 10 (IV Loss 包含了 Log+Linear, 数值较大)
+    3: 15.0,   # Stage 3 (Short)
+    4: 15.0,   # Stage 4 (Narrow)
+    5: 20.0,   # Stage 5 (Small)
+    6: 15.0    # Stage 6 (Global)
+}
+
+# [修改] 阶段强制切换红线 (Hard Stop)
+# 原来的 STAGE_MILESTONES 现在的含义变成：
+# "如果到了这个轮次还没达标，也强制踢到下一关"
+STAGE_MAX_ITERS = {
+    1: 50,    # 稍微放宽一点上限
+    2: 100,
+    3: 150,
+    4: 200,
+    5: 250,
+    6: 500
 }

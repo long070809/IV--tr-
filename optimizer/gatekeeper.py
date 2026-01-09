@@ -28,22 +28,22 @@ class Gatekeeper:
         soft_violation = 0.0
         features = {}
 
-        if current_stage >= 2:
-            # 运行 Low-Fi，显式指定跑 'long' 任务来提取特征
-            # 注意：Driver 里的 run_multidelity 会返回 features
+        if current_stage >= 3:
+            # 运行 Low-Fi 提取特征
             result = self.driver.run_multidelity(
                 candidate_vec,
                 fidelity='low',
-                active_tasks=['long']
+                active_tasks=['short']  # 注意：Stage 3 应该查 Short 的 SS，而不是 Long 的
             )
 
             features = result.get('features', {})
-            # 计算违反程度 (比如 SS > 100 mV/dec)
             soft_violation = PhysicalConstraints.calculate_soft_violation(features)
 
-            # 如果物理特性合格，直接放行
             if soft_violation <= 0:
                 return True, 0.0
+        else:
+            # Stage 1 & 2 直接放行 (相信物理方程的鲁棒性)
+            return True, 0.0
 
         # 3. [Active Learning] 不确定性救援 (维度适配版)
         # 只有当软约束失败 (soft_violation > 0) 时才进这里

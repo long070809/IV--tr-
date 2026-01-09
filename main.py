@@ -35,145 +35,91 @@ def denormalize_params(normalized_tensor):
     return dict(zip(PARAM_NAMES, physical_vals))
 
 
-def calculate_sdr_bounds(agent, top_k=10, expansion=0.1): #agent是一个对象，相当于里面的审计员都在这
-    """
-    [SDR 核心算法]
-    根据历史最好的 K 个点，计算新的缩减边界。
-    参数都是归一化的 [0,1]。
-    expansion: 扩充系数 (论文里的 alpha/gamma)，防止缩太死。
-    """
-    if len(agent.train_Y) < top_k:
-        return None, None
-
-    # 1. 找到最好的 Top-K 个点的索引
-    # train_Y 是负 Loss (越大越好)
-    top_indices = torch.topk(agent.train_Y.flatten(), k=top_k).indices
-
-    # 2. 取出对应的 X (归一化参数)
-    top_X = agent.train_X[top_indices]  # shape: (k, dim)
-
-    # 3. 计算每一维的 Min 和 Max
-    min_vals = top_X.min(dim=0).values
-    max_vals = top_X.max(dim=0).values
-
-    # 4. 计算当前跨度
-    widths = max_vals - min_vals
-
-    # 5. 向外扩充 (SDR 论文逻辑)
-    # 新下限 = Min - 0.1 * Width
-    # 新上限 = Max + 0.1 * Width
-    new_lb = min_vals - expansion * widths
-    new_ub = max_vals + expansion * widths
-
-    # 6. 钳位到 [0, 1] (不能超出物理定义的绝对边界)
-    new_lb = torch.clamp(new_lb, 0.0, 1.0)
-    new_ub = torch.clamp(new_ub, 0.0, 1.0)
-
-    return new_lb, new_ub
-
-
 def main():
     print("==================================================")
-    print("   TuRBO-m + SDR + Anisotropic Warping")
+    print("   TuRBO-m + SPSA-Guided Staged Optimization")
     print("==================================================")
 
+    # 1. 准备数据和驱动
     dm = DataManager()
     dm.load_all_data()
 
     driver = SpiceDriver(dm)
     agent = TurboAgent(driver)
 
-
-
-
-
-    # 4. 初始化 (LHS)
+    # 2. 初始化 (Stage 1 LHS)
+    # 这会运行 N_INIT 次仿真，建立初始 CV 模型
     agent.init_samples()
 
-    # 5. 优化主循环 (带 SDR 调度)
+    # 3. 优化主循环
     print("\n>>> Starting Optimization Loop...")
 
-    n_total_evals = MAX_EVALS
-    current_evals = N_INIT
-    iteration = 0
-
-    # SDR 调度参数
-    SDR_INTERVAL = 5  # 每 40 轮 (Batch) 触发一次 SDR
-    # =========================================================
-    # 🕵️‍♂️ [手动探针] 物理地形侦察
-    # =========================================================
-    print("\n🔍 [Debug Probe] 正在手动扫描 UA 的物理地形...")
-
-
-
-    while current_evals < n_total_evals:
-        iteration += 1
-        print(f"\n--- Iteration {iteration} (Evals: {current_evals}) ---")
-
-        # [SDR 触发逻辑]
-        if iteration > 0 and iteration % SDR_INTERVAL == 0:
-            print(f"\n📉 [SDR Triggered] 正在分析 Top-10 样本以缩减搜索空间...")
-            new_lb, new_ub = calculate_sdr_bounds(agent, top_k=15, expansion=0.1)
-            if new_lb is not None:
-                agent.set_sdr_bounds(new_lb, new_ub)
-
-                # 打印一下 Vth0 (假设是第0个) 的新范围看看
-                print(f"    Debug: Vth0 New Range (Norm): [{new_lb[0]:.3f}, {new_ub[0]:.3f}]")
-
+    # [修改点] 不再手动计数，直接以真实数据量为准
+    # 也不再手动调用 SDR，全部交给 TurboAgent 内部处理
+    while len(agent.train_Y) < MAX_EVALS:
         try:
+            # Agent 内部会自动处理：
+            # 1. 判断是否切 Stage
+            # 2. 如果切 Stage，自动跑 SPSA 预热
+            # 3. 跑 TuRBO 迭代
             agent.step()
-            current_evals += BATCH_SIZE  # 近似计数
+
         except KeyboardInterrupt:
             print("\n⚠️ User interrupted.")
             break
         except Exception as e:
+            # 打印完整的错误堆栈，方便调试
+            import traceback
+            traceback.print_exc()
             print(f"\n❌ Error: {e}")
             break
 
-    # 6. 保存最佳结果
+    # 4. 保存最佳结果
     print("\n===========================================")
     print("🏆 Optimization Finished!")
     print("===========================================")
 
     if len(agent.train_Y) == 0: return
 
+    # 找到历史最佳点 (注意 train_Y 存的是负 Loss，越大越好)
     best_idx = agent.train_Y.argmax().item()
     best_loss = -agent.train_Y[best_idx].item()
     raw_best_tensor = agent.train_X[best_idx]
 
-    print(f"🌟 Best Loss: {best_loss:.6e}")
+    print(f"🌟 Final Best Loss: {best_loss:.6e}")
+    print(f"🌟 Total Evals: {len(agent.train_Y)}")
 
-    # 反归一化并保存
+    # 反归一化
     best_params_dict = denormalize_params(raw_best_tensor)
 
-    print("\n📝 Best Parameters:")
+    # 打印前10个重要参数
+    print("\n📝 Best Parameters (Top 10 preview):")
     count = 0
     for k, v in best_params_dict.items():
         if count < 10: print(f"  {k:<10}: {v:.6g}")
         count += 1
     if count >= 10: print("  ...")
 
-    # 读取并替换模型
+    # 5. 生成最终 Model Card (.l 文件)
+    if not Path(MODEL_CARD_PATH).exists():
+        print(f"❌ Error: Model template not found at {MODEL_CARD_PATH}")
+        return
+
     raw_model_content = Path(MODEL_CARD_PATH).read_text(encoding='utf-8', errors='ignore')
     final_content = raw_model_content
 
+    # 正则替换参数值
     for key, val in best_params_dict.items():
+        # 匹配 key = val 或 key=val，不区分大小写
         pattern = re.compile(fr"(\b{key}\b\s*=\s*)(['\"]?[\d\.\+\-eE]+['\"]?)", re.IGNORECASE)
         if pattern.search(final_content):
             final_content = pattern.sub(fr"\g<1>{val:.6g}", final_content)
 
-    if re.search(r"\bcapmod\s*=\s*0", final_content, re.IGNORECASE):
-        pass
-
+    # 保存文件
     output_path = Path("final_best_model.l")
     output_path.write_text(final_content, encoding='utf-8')
-    print(f"\n✅ Model Saved: {output_path.resolve()}")
-    # 调试代码
-    if key == "toxe":
-        if pattern.search(final_content):
-            print(f"✅ 成功找到并替换了 toxe -> {val}")
-        else:
-            print(f"❌ 警告：在文件中没找到 toxe！请检查拼写或正则。")
+    print(f"\n✅ Final Model Saved: {output_path.resolve()}")
+
 
 if __name__ == "__main__":
     main()

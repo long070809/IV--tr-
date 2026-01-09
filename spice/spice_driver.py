@@ -1,13 +1,4 @@
 # -*- coding: utf-8 -*-
-"""
-[Spice Driver] 仿真调度总指挥 (最终物理隔离版)
-
-核心功能：
-1. 任务调度：根据 active_tasks 决定跑什么仿真。
-2. 物理锚定：在跑基础效应 (CV/Long) 时，强制锁死高阶效应参数 (Short/Narrow)，
-   防止 LHS 初始化时的随机噪声干扰 ARD 学习。
-3. 智能评分：IV (Hybrid Log+Linear) + CV (NRMSE)。
-"""
 import numpy as np
 import torch
 import pandas as pd
@@ -15,23 +6,14 @@ from config.device_setup import GEOMETRIES, PARAM_NAMES, PARAM_BOUNDS_DICT
 from config.turbo_settings import DEVICE
 from spice.spice_runner import run_simulation
 
-# =========================================================
-# [配置] 标称值锚点 (Nominal Anchors)
-# =========================================================
-# 当我们需要屏蔽某些物理效应时，将相关参数强制重置为这些典型值。
-# 请根据你的工艺文档 (Process Design Rule) 微调这些值。
+# [配置] 标称值锚点
 PARAM_NOMINALS = {
-    # --- 短沟道标称值 (用于 Long/CV 阶段屏蔽 Short 效应) ---
     'dvt0': 13.54, 'dvt1': 0.58, 'dvt2': -0.032,
     'eta0': 0.08, 'etab': -0.07, 'dsub': 0.56,
     'pclm': 1.3, 'pdiblc1': 0.39, 'pdiblc2': 0.0086,
-    'rdsw': 1200.0,  # 寄生电阻通常在 Long Channel 也不重要
-
-    # --- 窄沟道标称值 (用于 Long/CV/Short 阶段屏蔽 Narrow 效应) ---
+    'rdsw': 1200.0,
     'k3': 0.0, 'k3b': 0.0, 'w0': 0.0,
     'dwg': 0.0, 'dwb': 0.0,
-
-    # --- 小尺寸标称值 ---
     'dvt0w': 0.0, 'dvt1w': 5.3e6, 'dvt2w': -0.032
 }
 
@@ -41,7 +23,6 @@ class SpiceDriver:
         self.dm = data_manager
 
     def _clamp_params_by_config(self, params_dict):
-        """[安全卫士] 强制限制参数范围"""
         clamped_params = params_dict.copy()
         for key, val in params_dict.items():
             if key in PARAM_BOUNDS_DICT:
@@ -50,14 +31,12 @@ class SpiceDriver:
         return clamped_params
 
     def _vector_to_dict(self, vector):
-        """[解码] 归一化向量 -> 物理参数字典"""
         if torch.is_tensor(vector):
             norm_vals = vector.detach().cpu().numpy().flatten()
         else:
             norm_vals = np.array(vector).flatten()
 
         lbs, ubs = [], []
-        # 必须严格按照 PARAM_NAMES 顺序解包
         for name in PARAM_NAMES:
             l, u = PARAM_BOUNDS_DICT.get(name, (0.0, 1.0))
             lbs.append(l)
@@ -66,39 +45,45 @@ class SpiceDriver:
         phys_vals = np.array(lbs) + norm_vals * (np.array(ubs) - np.array(lbs))
         return dict(zip(PARAM_NAMES, phys_vals))
 
-    # =================================================================
-    # [核心] 多保真度仿真调度接口
-    # =================================================================
     def run_multidelity(self, params_vector, fidelity='high', active_tasks=None):
         """
-        :param active_tasks: list, 指定要跑哪些任务 (e.g. ['cv_cgg'] or ['long', 'short'])
+        [Debug Enhanced] 集成了 Softmax 聚合与详细日志
         """
-        # 1. 参数解码 (此时拿到的是包含 LHS 随机噪声的原始参数)
+        # 1. 参数解码
         raw_params = self._vector_to_dict(params_vector)
         base_params = self._clamp_params_by_config(raw_params)
 
         # 2. 任务解析
         tasks = []
-        if active_tasks:
-            tasks = [t for t in active_tasks if t in GEOMETRIES]
-
-        # [兜底] 如果没传 active_tasks，默认跑全量 (Global Stage)
-        if not tasks:
+        if active_tasks is None:
             tasks = list(GEOMETRIES.keys())
+        else:
+            # 如果用户指定了任务列表，必须严格匹配
+            valid_tasks = [t for t in active_tasks if t in GEOMETRIES]
+
+            # [新增] 调试检查：如果指定的任务一个都没找到，打印严重警告
+            if not valid_tasks and active_tasks:
+                print(
+                    f"❌ [Driver Error] Request '{active_tasks}' NOT found in GEOMETRIES keys: {list(GEOMETRIES.keys())}")
+                # 返回一个巨大的 Loss，强迫优化器意识到出问题了，而不是默默跑全量
+                return {'loss': 1e6, 'features': {}, 'breakdown': {'error': 1e6}}
+
+            tasks = valid_tasks
+
+        # print(f"--- [Driver] Start Sim. Tasks: {tasks} ---")
 
         # 3. 循环仿真
-        total_loss = 0.0
         loss_breakdown = {}
         feature_cache = {}
+        weighted_errors_list = []
+        debug_anchor_info = []  # 用于日志
+        rms_list = []  # [新增] 收集各个任务的 RMS
 
         for geo_key in tasks:
             geo_config = GEOMETRIES[geo_key].copy()
             geo_config['name'] = geo_key
 
-            # =========================================================
-            # [关键逻辑] 物理锚定 (Physics Anchoring)
-            # 目的：根据当前任务类型，强制清洗掉不相关的“噪声参数”
-            # =========================================================
+            # --- 物理锚定逻辑 ---
             sim_params = base_params.copy()
 
             # 定义噪声组
@@ -107,122 +92,111 @@ class SpiceDriver:
             small_noise = ['dvt0w', 'dvt1w', 'dvt2w']
 
             keys_to_reset = []
+            anchor_reason = ""
 
-            # --- A. 跑 CV 或 Long Channel ---
-            # 此时我们要看 Vth0, Toxe, U0 等核心参数
-            # 但绝不想看 Short/Narrow 效应 (防止 LHS 随机值干扰)
             if 'cv' in geo_key.lower() or 'long' in geo_key.lower():
                 keys_to_reset = short_noise + narrow_noise + small_noise
-
-            # --- B. 跑 Short Channel ---
-            # 保留 Short 参数！保留 Long 参数 (作为基底)！
-            # 只清除 Narrow, Small
+                anchor_reason = "Clean Short/Narrow/Small"
             elif 'short' in geo_key.lower():
                 keys_to_reset = narrow_noise + small_noise
-
-            # --- C. 跑 Narrow Channel ---
-            # 保留 Narrow 参数！
-            # 清除 Short (通常 Narrow 器件 L 也是大的), Small
+                anchor_reason = "Clean Narrow/Small"
             elif 'narrow' in geo_key.lower():
                 keys_to_reset = short_noise + small_noise
+                anchor_reason = "Clean Short/Small"
 
-            # 执行覆盖
+            reset_count = 0
             for k in keys_to_reset:
                 if k in PARAM_NOMINALS:
-                    # 只有当 PARAM_NOMINALS 里定义了标称值才覆盖
                     sim_params[k] = PARAM_NOMINALS[k]
+                    reset_count += 1
 
-            # =========================================================
-            # 4. 执行仿真与算分
-            # =========================================================
+            # [Debug Log] 打印锚定情况
+            if reset_count > 0:
+                # print(f"    [{geo_key}] {anchor_reason}: Reset {reset_count} params to nominal.")
+                pass
 
-            # A. 获取测量数据
+            # --- 运行仿真 ---
             meas_df = self.dm.get_data(geo_key)
             if meas_df is None or meas_df.empty:
+                print(f"❌  [{geo_key}] Meas Data Missing!")
                 loss_breakdown[geo_key] = 1e6
+                weighted_errors_list.append(1e6)
                 continue
 
-            # B. 统一列名 (Robust Renaming)
-            rename_map = {
-                'Ids': 'ID', 'Ids_meas': 'ID', 'id': 'ID',
-                'Cgg': 'CGG', 'cgg': 'CGG', 'Y': 'CGG',
-                'Vgs': 'VGS', 'vgs': 'VGS', 'X': 'VGS',
-                'Vds': 'VDS', 'vds': 'VDS',
-                'Vbs': 'VBS', 'vbs': 'VBS'
-            }
+            # 列名统一
+            rename_map = {'Ids': 'ID', 'Cgg': 'CGG', 'Y': 'CGG', 'vgs': 'VGS', 'vds': 'VDS', 'vbs': 'VBS'}
             meas_df.rename(columns=rename_map, inplace=True)
-
-            # 兼容性补丁：如果没有显式的 ID/CGG 列，尝试用 Y 列
             is_cv = 'cv' in geo_key.lower()
-            if is_cv and 'CGG' not in meas_df.columns and 'Y' in meas_df.columns:
-                meas_df['CGG'] = meas_df['Y']
-            if not is_cv and 'ID' not in meas_df.columns and 'Y' in meas_df.columns:
-                meas_df['ID'] = meas_df['Y']
+            if is_cv and 'CGG' not in meas_df.columns and 'Y' in meas_df.columns: meas_df['CGG'] = meas_df['Y']
+            if not is_cv and 'ID' not in meas_df.columns and 'Y' in meas_df.columns: meas_df['ID'] = meas_df['Y']
 
-            # C. 运行仿真 (使用净化后的 sim_params)
             sim_df = run_simulation(sim_params, geo_config)
 
-            # D. 计算 Loss
+            # --- 计算 Loss ---
             if sim_df.empty:
-                task_loss = 10000.0
+                task_loss, task_rms = 10000.0, 100.0
             else:
-                task_loss = self._calculate_loss(sim_df, meas_df, geo_key)
-
+                task_loss, task_rms = self._calculate_loss(sim_df, meas_df, geo_key)
             loss_breakdown[geo_key] = task_loss
+            loss_breakdown[f"{geo_key}_RMS"] = task_rms  # 存下来方便 Debug
+            rms_list.append(task_rms)  # 收集
 
-            # 累加 Total (High-Fi 时 Agent 会重算，这里仅作参考)
+            # 计算单项加权误差
             weight = geo_config.get('weight', 1.0)
-            total_loss += task_loss * weight
+            weighted_error = task_loss * weight
+            weighted_errors_list.append(weighted_error)
 
-            # E. 提取特征 (仅 Low-Fi 且跑了 Long 时)
-            if fidelity == 'low' and geo_key == 'long':
+            # print(f"    [{geo_key}] Loss={task_loss:.4f} * W({weight}) = {weighted_error:.4f}")
+
+            # 提取特征
+            if geo_key == 'long' and not sim_df.empty:
                 feature_cache = self._extract_features(sim_df)
 
-        # 记录 Total
-        loss_breakdown['total'] = total_loss
+        # ====================================================
+        # [创新点核心] Softmax Aggregation
+        # ====================================================
+        total_loss = 0.0
+        if weighted_errors_list:
+            err_tensor = torch.tensor(weighted_errors_list, dtype=torch.float32, device=DEVICE)
+            beta = 10.0
+            softmax_val = (1.0 / beta) * torch.logsumexp(beta * err_tensor, dim=0)
+            alpha = 0.1
+            linear_sum = err_tensor.sum()
+            total_loss = softmax_val + alpha * linear_sum
+            total_loss = total_loss.item()
 
-        # ====================================================
-        # [返回值逻辑]
-        # ====================================================
-        if fidelity == 'low':
-            # Low-Fi: 返回结构体，带特征
-            if not feature_cache: feature_cache = {'SS': 10.0, 'min_gm': -1.0}
-            return {
-                'loss': total_loss,
-                'features': feature_cache,
-                'breakdown': loss_breakdown
-            }
-        else:
-            # High-Fi: 直接返回字典，供 Agent 算 GBS-Loss
-            return loss_breakdown
+            # [Debug Log] 打印聚合结果
+            # err_str = ", ".join([f"{e:.2f}" for e in weighted_errors_list])
+            # print(f"    [Softmax] Inputs=[{err_str}] -> Total={total_loss:.4f}")
+
+        loss_breakdown['total'] = total_loss
+        current_rms = max(rms_list) if rms_list else 100.0
+        if not feature_cache: feature_cache = {'SS': 70.0, 'min_gm': 1e-6}
+
+        return {
+            'loss': total_loss,
+            'features': feature_cache,
+            'breakdown': loss_breakdown,
+            'rms': current_rms
+        }
 
     def _calculate_loss(self, sim_df, meas_df, geo_key):
-        """
-        [Loss 计算引擎]
-        CV: NRMSE
-        IV: Hybrid (Log + Linear)
-        """
         is_cv = 'cv' in geo_key.lower() or 'CGG' in meas_df.columns
         target_col = 'CGG' if is_cv else 'ID'
 
-        if target_col not in sim_df.columns: return 1e6
+        if target_col not in sim_df.columns: return 1e6, 100.0  # 返回 Loss, RMS
 
-        # --- 智能数据对齐 ---
         potential_bias = ['VGS', 'VDS', 'VBS']
         on_keys = [c for c in potential_bias if c in sim_df.columns and c in meas_df.columns]
 
+        # --- 数据对齐 (保持不变) ---
         if not on_keys:
-            # 暴力对齐兜底
             min_len = min(len(sim_df), len(meas_df))
             y_sim = sim_df[target_col].values[:min_len]
             y_meas = meas_df[target_col].values[:min_len]
         else:
-            # 精确对齐
-            # 显式重命名防止后缀混乱
             meas_aligned = meas_df.copy()
             sim_aligned = sim_df.copy()
-
-            # Round 避免浮点不匹配
             for k in on_keys:
                 meas_aligned[k] = meas_aligned[k].round(3)
                 sim_aligned[k] = sim_aligned[k].round(3)
@@ -232,64 +206,89 @@ class SpiceDriver:
             sim_aligned.rename(columns={target_col: sim_col}, inplace=True)
 
             merged = pd.merge(meas_aligned, sim_aligned, on=on_keys, how='inner')
-
-            if merged.empty: return 1e6  # 对齐失败
-
+            if merged.empty: return 1e6, 100.0
             y_meas = merged[meas_col].values
             y_sim = merged[sim_col].values
 
-        # --- Loss 公式 ---
+        # =========================================================
+        # [核心逻辑] 回归经典：Hybrid Loss 用于优化，RMS 用于考核
+        # =========================================================
+
+        # 1. 计算 RMS (只作为 KPI 考核指标，不参与优化)
+        # ---------------------------------------------------------
         if is_cv:
-            # CV: Normalized RMSE
-            val_meas = np.abs(y_meas) * 1e12  # pF -> F 缩放
-            val_sim = np.abs(y_sim) * 1e12
-            meas_range = np.max(val_meas) - np.min(val_meas) + 1e-9
-            rmse = np.sqrt(np.mean((val_sim - val_meas) ** 2))
-            return (rmse / meas_range) * 100.0
+            # CV RMS (NRMSE %)
+            meas_range = np.max(np.abs(y_meas)) - np.min(np.abs(y_meas)) + 1e-15
+            rmse_val = np.sqrt(np.mean((y_sim - y_meas) ** 2))
+            rms_percent = (rmse_val / meas_range) * 100.0
         else:
-            # IV: Hybrid Log + Linear
+            # IV RMS (Relative Error %)
+            # 过滤掉极小的电流噪音，只算主电流区的误差
+            mask = np.abs(y_meas) > 1e-10
+            if np.sum(mask) > 0:
+                rel_error = (y_sim[mask] - y_meas[mask]) / y_meas[mask]
+                rms_percent = np.sqrt(np.mean(rel_error ** 2)) * 100.0
+                rms_percent = min(rms_percent, 100.0)  # 封顶显示
+            else:
+                rms_percent = 100.0
+
+        # 2. 计算 Hybrid Loss (你之前的配方，GP 最爱)
+        # ---------------------------------------------------------
+        if is_cv:
+            # CV Loss 可以直接用 RMS 或者 NRMSE
+            opt_loss = rms_percent
+        else:
+            # IV Loss: Log + Linear 混合
             eps = 1e-18
-            It = 1e-6  # 电流阈值
+            It = 1e-6
             val_meas = np.abs(y_meas) + eps
             val_sim = np.abs(y_sim) + eps
 
-            # Log Error (Quantity order)
             log_diff = np.log10(val_sim) - np.log10(val_meas)
-
-            # Linear Relative Error (On-current accuracy)
             rel = np.abs(val_sim - val_meas) / np.maximum(val_meas, It)
-            rel = np.clip(rel, 0.0, 5.0)  # Clip extreme errors
+            rel = np.clip(rel, 0.0, 5.0)  # 限制单点误差爆炸
 
-            # Soft Switch Weighting
             tau = 0.25
+            # 权重函数：大电流区 w->1 (看 Linear)，小电流区 w->0 (看 Log)
             w = 1.0 / (1.0 + np.exp(-(np.log10(val_meas) - np.log10(It)) / tau))
 
-            # Combined per-point loss
             per_point = (1.0 - w) * (log_diff ** 2) + w * (rel ** 2)
 
-            # Scale to ~0-100 range
-            return np.sqrt(np.mean(per_point)) * 40.0
+            # 你的魔法系数 40.0
+            opt_loss = np.sqrt(np.mean(per_point)) * 40.0
+
+        return opt_loss, rms_percent
 
     def _extract_features(self, df):
-        """[Gatekeeper] 提取 SS 和 min_gm"""
         feats = {'SS': 70.0, 'min_gm': 1e-6}
         try:
-            if 'VGS' in df.columns and 'ID' in df.columns:
-                df = df.sort_values('VGS')
-                id_val = df['ID'].abs().values
-                vgs = df['VGS'].values
+            if 'VGS' not in df.columns or 'ID' not in df.columns: return feats
 
-                # min_gm (check oscillation)
-                gm = np.gradient(id_val, vgs)
-                feats['min_gm'] = np.min(gm)
+            if 'VDS' in df.columns:
+                min_vds = df['VDS'].min()
+                target_df = df[abs(df['VDS'] - min_vds) < 0.01].copy()
+            else:
+                target_df = df.copy()
 
-                # SS
-                sub_mask = (id_val > 1e-10) & (id_val < 1e-7)
-                if np.sum(sub_mask) > 3:
-                    log_id = np.log10(id_val[sub_mask])
-                    sub_vgs = vgs[sub_mask]
-                    slope = np.polyfit(sub_vgs, log_id, 1)[0]
-                    if slope > 0: feats['SS'] = (1.0 / slope) * 1000.0
-        except:
+            target_df = target_df.drop_duplicates(subset=['VGS'])
+            target_df = target_df.sort_values('VGS')
+
+            id_val = target_df['ID'].abs().values
+            vgs = target_df['VGS'].values
+
+            if len(vgs) < 5: return feats
+
+            gm = np.gradient(id_val, vgs)
+            feats['min_gm'] = np.min(gm)
+
+            sub_mask = (id_val > 1e-10) & (id_val < 1e-7)
+            if np.sum(sub_mask) > 3:
+                log_id = np.log10(id_val[sub_mask])
+                sub_vgs = vgs[sub_mask]
+                slope = np.polyfit(sub_vgs, log_id, 1)[0]
+                if slope > 0:
+                    feats['SS'] = (1.0 / slope) * 1000.0
+                    # print(f"    [Features] SS={feats['SS']:.1f} mV/dec")
+        except Exception:
             pass
         return feats
