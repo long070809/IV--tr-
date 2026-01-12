@@ -69,10 +69,10 @@ SOFT_CONSTRAINT_PENALTY = 1000.0
 
 STAGE_THRESHOLDS = {
     1: 3.0,    # Stage 1 (CV) 目标: 误差 < 5%
-    2: 3.0,   # Stage 2 (Long) 目标: 误差 < 10 (IV Loss 包含了 Log+Linear, 数值较大)
+    2: 15.0,   # Stage 2 (Long) 目标: 误差 < 10 (IV Loss 包含了 Log+Linear, 数值较大)
     3: 15.0,   # Stage 3 (Short)
     4: 15.0,   # Stage 4 (Narrow)
-    5: 20.0,   # Stage 5 (Small)
+    5: 20.0,   # Stage 5 (Small)5
     6: 15.0    # Stage 6 (Global)
 }
 
@@ -81,9 +81,22 @@ STAGE_THRESHOLDS = {
 # "如果到了这个轮次还没达标，也强制踢到下一关"
 STAGE_MAX_ITERS = {
     1: 10,    # 稍微放宽一点上限
-    2: 100,
-    3: 300,
-    4: 400,
-    5: 500,
-    6: 700
+    2: 30,
+    3: 30,
+    4: 30,
+    5: 30,
+    6: 30
 }
+
+
+# =========================================================
+# 🔬 [消融实验开关]
+# =========================================================
+# True: 开启 KNN-Local GP (只用 Top-N + Nearest-K 训练，O(1) 复杂度)
+# False: 关闭 (使用全量历史数据训练，O(N^3) 复杂度)
+USE_KNN_LOCAL_GP = True
+
+# KNN 设置
+MAX_GP_SAMPLES = 60      # GP 训练集最大容量
+KNN_TOP_BEST = 10        # 保留全局最好的 N 个点
+KNN_NEIGHBORS = 50       # 保留离 TR 中心最近的 K 个点

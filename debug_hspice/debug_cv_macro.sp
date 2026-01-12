@@ -3,7 +3,7 @@
         .options numdgt=6 measdgt=6 ingold=2 post=2 dccap=1
         .option brief=1
         .temp 25.0
-        .include 'C:/Users/long/AppData/Local/Temp/turbo_model_8c8ef919.l'
+        .include 'C:/Users/long/AppData/Local/Temp/turbo_model_f0a0608e.l'
 
         .param W_dev = 0.001
         .param L_dev = 1e-05
