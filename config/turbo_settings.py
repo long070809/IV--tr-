@@ -11,7 +11,7 @@ from pathlib import Path
 HSPICE_CMD = r"C:\synopsys\Hspice_P-2019.06-SP1-1\WIN64\hspice.exe" # 修改为你的真实路径
 MODEL_CARD_PATH = r"D:\DeskTop\mn5_spice\model_nmos.l" # 修改为你的真实模型路径
 
-
+USE_STAGE_WARMUP = False
 
 
 
@@ -100,3 +100,18 @@ USE_KNN_LOCAL_GP = True
 MAX_GP_SAMPLES = 60      # GP 训练集最大容量
 KNN_TOP_BEST = 10        # 保留全局最好的 N 个点
 KNN_NEIGHBORS = 50       # 保留离 TR 中心最近的 K 个点
+
+# config/turbo_settings.py 或 device_setup.py
+
+import torch
+
+# 自动检测 GPU
+if torch.cuda.is_available():
+    DEVICE = torch.device("cuda")
+    print(f"⚡ [Hardware] Using GPU: {torch.cuda.get_device_name(0)}")
+else:
+    DEVICE = torch.device("cpu")
+    print("🐢 [Hardware] GPU not found, using CPU.")
+
+# 确保数据类型是 float64 (Double)，这对 GP 的数值稳定性至关重要
+DTYPE = torch.double

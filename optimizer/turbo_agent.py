@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 import torch
 import os
-
+from concurrent.futures import ThreadPoolExecutor
 # [修复] 消除 Windows 下 KMeans 的内存泄漏警告，并提升小数据聚类速度
 os.environ["OMP_NUM_THREADS"] = "1"
 import numpy as np
@@ -118,16 +118,34 @@ class TurboAgent:
             x_global = self.sdr_lb + sample_relative_tensor * current_width
 
             # 4. 执行仿真
+            print(f"    🚀 [Parallel] Firing up 8 workers for {len(x_global)} simulations...")
             y_list = []
+            rms_list = []
             # 侦察阶段通常跑 cv_macro 或当前 stage 的简单任务
             init_tasks = ['cv_macro']
 
-            for i, x in enumerate(x_global):
-                # x 已经是归一化到全局 [0,1] 的值了，可以直接传给 driver
-                # driver 内部会把它映射到物理参数 (PARAM_BOUNDS_DICT)
-                res = self.driver.run_multidelity(x, fidelity='high', active_tasks=init_tasks)
+            def _worker_sim(params):
+                # 注意：driver 必须是线程安全的（也就是生成独立的文件名）
+                res = self.driver.run_multidelity(params, fidelity='high', active_tasks=init_tasks)
+                return res
+
+            # 使用线程池 (max_workers=8 对应你的 8 核)
+            # 如果你的 SPICE license 有限子，请调整这个数字
+            with ThreadPoolExecutor(max_workers=8) as executor:
+                # 将 Tensor 转为 list 传给 map
+                # map 会按顺序返回结果，所以不需要担心顺序乱掉
+                results = list(executor.map(_worker_sim, x_global))
+
+            # 处理结果
+            for res in results:
                 y_list.append(-res['loss'])
-                if res['rms'] < self.best_stage_rms: self.best_stage_rms = res['rms']
+                rms_list.append(res['rms'])
+                if res['rms'] < self.best_stage_rms:
+                    self.best_stage_rms = res['rms']
+
+            # 打印一下统计信息，不再刷屏打印每一条
+            avg_rms = sum(rms_list) / len(rms_list)
+            print(f"    ✅ [Batch Done] Avg RMS: {avg_rms:.2f}%, Best: {self.best_stage_rms:.2f}%")
 
             # 5. 存入历史数据
             y_tensor = torch.tensor(y_list, dtype=DTYPE, device=DEVICE).unsqueeze(-1)
@@ -342,8 +360,10 @@ class TurboAgent:
                 self.train_X = torch.empty(0, PARAM_DIM, dtype=DTYPE, device=DEVICE)
                 self.train_Y = torch.empty(0, 1, dtype=DTYPE, device=DEVICE)
                 self.ema_sensitivity = None
-                self._warmup_for_stage(next_stage, n_pairs=3, override_base_params=legacy_best_params)
-
+                if USE_STAGE_WARMUP:
+                    self._warmup_for_stage(next_stage, n_pairs=3, override_base_params=legacy_best_params)
+                else:
+                    print(f"⚠️ [Warm-up Skipped] USE_STAGE_WARMUP={USE_STAGE_WARMUP}. Relying on pure ARD exploration.")
             self.current_stage = next_stage
             self._init_trust_regions()
             self.iteration_count = 0
