@@ -1,5 +1,9 @@
 # -*- coding: utf-8 -*-
 import torch
+import os
+
+# [修复] 消除 Windows 下 KMeans 的内存泄漏警告，并提升小数据聚类速度
+os.environ["OMP_NUM_THREADS"] = "1"
 import numpy as np
 import os
 import re
@@ -13,6 +17,7 @@ from config.turbo_settings import *  # 确保这里包含 USE_KNN_LOCAL_GP, KNN_
 from optimizer.surrogate import create_gp_model
 from optimizer.gatekeeper import Gatekeeper
 from config.device_setup import PARAM_MODULES, PARAM_NAMES, PARAM_BOUNDS_DICT
+from sklearn.cluster import KMeans
 
 # -------------------------------------------------------------------------
 # 全局辅助：参数组索引映射
@@ -29,7 +34,7 @@ class TurboState:
         self.dim = dim
         self.center = center
         self.length = 0.1
-        self.length_min = 0.5 ** 7
+        self.length_min = 0.5 ** 4
         self.length_max = 1.6
         self.failure_counter = 0
         self.success_counter = 0
@@ -71,49 +76,210 @@ class TurboAgent:
         self.ema_sensitivity = None
         self.best_stage_rms = 100.0  # RMS 记录
 
+
     def init_samples(self):
-        """LHS 初始化 (Stage 1)"""
-        if USE_LHS_INIT:
-            print(f"🚀 [Init] Running LHS Sampling (n={N_INIT})...")
-            sampler = qmc.LatinHypercube(d=PARAM_DIM)
-            sample = sampler.random(n=N_INIT)
-            x_tensor = torch.tensor(sample, dtype=DTYPE, device=DEVICE)
-        else:
-            x_tensor = torch.rand(N_INIT, PARAM_DIM, dtype=DTYPE, device=DEVICE)
+        """
+        [Scouting Phase]
+        逻辑：
+        1. 设定初始窗口：以物理中心的 10% 为起点 (Start Small)。
+        2. Sobol 侦察：在窗口内均匀撒点。
+        3. 边界诊断：检查好点是否撞墙。
+        4. 自动扩张：如果撞墙则扩大窗口，但绝不突破物理极限 (Hard Limits)。
+        """
+        print(f"🚀 [Scouting] Initializing Smart Scouting Protocol...")
 
-        print(f"    Running initial simulations ({N_INIT})...")
-        y_list = []
-        init_tasks = ['cv_macro']
+        # 1. 设定初始搜索窗口 (Soft Bounds)
+        # 我们在归一化空间 [0, 1] 中操作
+        # 初始窗口设为 [0.45, 0.55] (即中心的 10%)
+        initial_radius = 0.1
+        self.sdr_lb = torch.full((PARAM_DIM,), 0.5 - initial_radius, dtype=DTYPE, device=DEVICE)
+        self.sdr_ub = torch.full((PARAM_DIM,), 0.5 + initial_radius, dtype=DTYPE, device=DEVICE)
 
-        for i, x in enumerate(x_tensor):
-            result = self.driver.run_multidelity(x, fidelity='high', active_tasks=init_tasks)
-            loss_scalar = result['loss']
-            real_rms = result['rms']
+        n_scout_base = 256  # 首轮侦察点数
+        iteration = 0
+        max_expansions = 5  # 最大扩张次数
 
-            y_list.append(-loss_scalar)
-            if real_rms < self.best_stage_rms:
-                self.best_stage_rms = real_rms
+        while True:
+            # 补盲轮次少采一点，首轮多采一点
+            n_current = n_scout_base if iteration == 0 else 64
 
-            if i % 5 == 0:
-                print(f"    [Init] Sample {i}/{N_INIT} -> Loss={loss_scalar:.4f} [RMS={real_rms:.2f}%]")
+            # 计算当前窗口占全物理空间的比例 (仅用于打印)
+            window_ratio = (self.sdr_ub - self.sdr_lb).mean().item() * 100
+            print(f"    🔭 [Round {iteration}] Window: {window_ratio:.1f}% of Global. Sampling n={n_current}...")
 
-        self.train_X = x_tensor
-        self.train_Y = torch.tensor(y_list, dtype=DTYPE, device=DEVICE).unsqueeze(-1)
-        self._init_trust_regions()
-        print(f"✅ [Init] Finished. Best RMS so far: {self.best_stage_rms:.2f}%")
+            # 2. Sobol 采样 (产生 [0, 1] 的相对坐标)
+            sampler = qmc.Sobol(d=PARAM_DIM, scramble=True)
+            sample_relative = sampler.random(n=n_current)
+            sample_relative_tensor = torch.tensor(sample_relative, dtype=DTYPE, device=DEVICE)
+
+            # 3. 映射到当前的 Soft Bounds
+            # 公式: X_global = Soft_LB + X_relative * (Soft_UB - Soft_LB)
+            current_width = self.sdr_ub - self.sdr_lb
+            x_global = self.sdr_lb + sample_relative_tensor * current_width
+
+            # 4. 执行仿真
+            y_list = []
+            # 侦察阶段通常跑 cv_macro 或当前 stage 的简单任务
+            init_tasks = ['cv_macro']
+
+            for i, x in enumerate(x_global):
+                # x 已经是归一化到全局 [0,1] 的值了，可以直接传给 driver
+                # driver 内部会把它映射到物理参数 (PARAM_BOUNDS_DICT)
+                res = self.driver.run_multidelity(x, fidelity='high', active_tasks=init_tasks)
+                y_list.append(-res['loss'])
+                if res['rms'] < self.best_stage_rms: self.best_stage_rms = res['rms']
+
+            # 5. 存入历史数据
+            y_tensor = torch.tensor(y_list, dtype=DTYPE, device=DEVICE).unsqueeze(-1)
+            if iteration == 0:
+                self.train_X = x_global
+                self.train_Y = y_tensor
+            else:
+                self.train_X = torch.cat([self.train_X, x_global])
+                self.train_Y = torch.cat([self.train_Y, y_tensor])
+
+            # 6. 边界诊断与扩张
+            if iteration >= max_expansions:
+                print("    🛑 Max expansions reached. Locking bounds.")
+                break
+
+            needs_expand, new_lb, new_ub = self._check_boundaries_and_expand()
+
+            if needs_expand:
+                print(f"    ⚠️ [Alert] Edge Detection! Expanding search window...")
+                self.sdr_lb = new_lb
+                self.sdr_ub = new_ub
+                iteration += 1
+            else:
+                print("    ✅ Terrain looks good. Good points are contained.")
+                break
+
+        # 侦察结束，部署战术小队
+        self._init_trust_regions_via_clustering()
+
+        # =================================================================
+        # [缺失的方法] 边界诊断逻辑
+        # =================================================================
+    def _check_boundaries_and_expand(self):
+        """
+        检查 Top-20% 的点是否贴在当前 Soft Bounds 的边界上。
+        如果贴边，就向外扩张 Soft Bounds (但不超过 [0, 1])。
+        """
+        # 如果没有数据，直接返回
+        if len(self.train_Y) == 0:
+            return False, self.sdr_lb, self.sdr_ub
+
+        # 筛选 Top 20% 的好点 (注意：train_Y 存的是 -Loss，所以值越大越好)
+        n_top = max(5, int(len(self.train_Y) * 0.2))
+        _, top_indices = torch.topk(self.train_Y.view(-1), k=n_top)
+        top_X = self.train_X[top_indices]  # [N_top, Dim]
+
+        new_lb = self.sdr_lb.clone()
+        new_ub = self.sdr_ub.clone()
+        expanded = False
+
+        for dim in range(PARAM_DIM):
+            curr_lb = self.sdr_lb[dim]
+            curr_ub = self.sdr_ub[dim]
+            width = curr_ub - curr_lb
+
+            dim_vals = top_X[:, dim]
+
+            # --- 检测下界撞墙 (Bottom Hit) ---
+            # 判定标准：好点落在 [LB, LB + 5% Width] 区间内
+            threshold_lb = curr_lb + 0.05 * width
+            n_hit_lb = (dim_vals < threshold_lb).sum().item()
+
+            if n_hit_lb > n_top * 0.3:  # 超过 30% 的好点撞墙
+                step = width * 0.5
+                target_lb = max(0.0, curr_lb - step)  # 限制在 0.0
+                if target_lb < curr_lb - 1e-9:  # 确保确实变小了
+                    new_lb[dim] = target_lb
+                    expanded = True
+                    # print(f"        👉 Dim {dim} Expanding Left -> {target_lb:.3f}")
+
+            # --- 检测上界撞墙 (Top Hit) ---
+            threshold_ub = curr_ub - 0.05 * width
+            n_hit_ub = (dim_vals > threshold_ub).sum().item()
+
+            if n_hit_ub > n_top * 0.3:
+                step = width * 0.5
+                target_ub = min(1.0, curr_ub + step)  # 限制在 1.0
+                if target_ub > curr_ub + 1e-9:
+                    new_ub[dim] = target_ub
+                    expanded = True
+                    # print(f"        👉 Dim {dim} Expanding Right -> {target_ub:.3f}")
+
+        return expanded, new_lb, new_ub
 
     def _init_trust_regions(self):
-        if len(self.train_Y) == 0: return
-        best_idx = self.train_Y.argmax()
-        center = self.train_X[best_idx]
-        center_y = self.train_Y[best_idx].item()
-        self.trust_regions = []
-        for i in range(N_TRUST_REGIONS):
-            tr = TurboState(PARAM_DIM, center)
-            tr.center_y_val = center_y
-            self.trust_regions.append(tr)
-        print(f"    [TrustRegion] Initialized around best Loss={-center_y:.4f}")
+        # 兼容旧接口，直接调用新逻辑
+        self._init_trust_regions_via_clustering()
 
+
+    def _init_trust_regions_via_clustering(self):
+        """
+        利用侦察数据，通过聚类部署 4 个战术小队 (Trust Regions)。
+        摒弃随机游走，全部基于数据驱动。
+        """
+        if len(self.train_Y) == 0: return
+        print(f"    🧩 [Deployment] Analyzing intel to deploy {N_TRUST_REGIONS} Trust Regions...")
+
+        # 1. 准备精英数据
+        n_top = max(10, int(len(self.train_Y) * 0.2))
+        top_vals, top_indices = torch.topk(self.train_Y.view(-1), k=n_top)
+        top_X = self.train_X[top_indices].cpu().numpy()
+
+        # 2. 强制聚类 (K=4)
+        # 即使是单峰，切成 4 块也能从不同角度包围极值
+        n_clusters = N_TRUST_REGIONS
+        self.trust_regions = []
+
+        try:
+            kmeans = KMeans(n_clusters=n_clusters, n_init=20)
+            kmeans.fit(top_X)
+            centers = kmeans.cluster_centers_  # [4, Dim]
+
+            # 按中心点附近的真实 Loss 排序，决定谁是主攻(Ace)
+            centers_info = []
+            for c in centers:
+                c_tensor = torch.tensor(c, dtype=DTYPE, device=DEVICE)
+                # 找最近的真实点
+                dists = torch.cdist(self.train_X, c_tensor.unsqueeze(0)).squeeze()
+                nearest_idx = dists.argmin()
+                score = self.train_Y[nearest_idx].item()
+                real_X = self.train_X[nearest_idx].clone()
+                centers_info.append({'center': c_tensor, 'score': score, 'real_X': real_X})
+
+            # 排序：Score 越大越好 (Loss 越小)
+            centers_info.sort(key=lambda x: x['score'], reverse=True)
+
+            # 3. 部署 TR
+            for i, info in enumerate(centers_info):
+                tr = TurboState(PARAM_DIM, info['center'])
+
+                # TR-0 (Ace): 半径小 (0.1)，精细操作
+                # TR-1/2/3 (Squad): 半径稍大 (0.25)，覆盖周围
+                tr.length = 0.1 if i == 0 else 0.25
+
+                tr.center_y_val = info['score']
+                tr.best_Y = info['score']
+                tr.best_X = info['real_X']
+
+                role = "Ace" if i == 0 else f"Squad-{i}"
+                self.trust_regions.append(tr)
+                print(f"       TR-{i} [{role}]: Anchored (Loss: {-info['score']:.4f})")
+
+        except Exception as e:
+            print(f"    ⚠️ Clustering failed ({e}). Fallback to Top-K.")
+            # 降级方案：直接取最好的 N 个点作为中心
+            for i in range(N_TRUST_REGIONS):
+                if i >= len(top_X): break
+                tr = TurboState(PARAM_DIM, torch.tensor(top_X[i], device=DEVICE))
+                tr.center_y_val = top_vals[i].item()
+                tr.best_Y = top_vals[i].item()
+                tr.best_X = torch.tensor(top_X[i], device=DEVICE)
+                self.trust_regions.append(tr)
     def set_sdr_bounds(self, lb_norm, ub_norm):
         self.sdr_lb = lb_norm
         self.sdr_ub = ub_norm

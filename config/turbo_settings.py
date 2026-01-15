@@ -9,7 +9,7 @@ from pathlib import Path
 #模型和hspice路径
 
 HSPICE_CMD = r"C:\synopsys\Hspice_P-2019.06-SP1-1\WIN64\hspice.exe" # 修改为你的真实路径
-MODEL_CARD_PATH = r"D:\DeskTop\mn5_spice\model_0.18-0.15.l" # 修改为你的真实模型路径
+MODEL_CARD_PATH = r"D:\DeskTop\mn5_spice\model_nmos.l" # 修改为你的真实模型路径
 
 
 
@@ -29,8 +29,8 @@ USE_TURBO_M = True           # TuRBO-m 多信赖域机制
 USE_GATEKEEPER = True        # 门神筛选 (物理约束拦截)
 
 # ================= 2. 运行参数 =================
-N_TRUST_REGIONS = 1         # 信赖域数量 (TuRBO-m 的 m)
-BATCH_SIZE = 1               # 并行 Batch 大小
+N_TRUST_REGIONS = 4         # 信赖域数量 (TuRBO-m 的 m)
+BATCH_SIZE = 2               # 并行 Batch 大小
 N_INIT = 40                  # 初始采样点数量 (通常是维度的 2~3 倍)
 MAX_EVALS = 500             # 总迭代次数预算
 #$$\text{总轮次 (Total Iterations)} \approx \frac{\text{总预算 (MAX\_EVALS)} - \text{初始点 (N\_INIT)}}{\text{每批数量 (BATCH\_SIZE)}}$$
@@ -68,8 +68,8 @@ GATEKEEPER_UNCERTAINTY_TH = 0.5
 SOFT_CONSTRAINT_PENALTY = 1000.0
 
 STAGE_THRESHOLDS = {
-    1: 3.0,    # Stage 1 (CV) 目标: 误差 < 5%
-    2: 15.0,   # Stage 2 (Long) 目标: 误差 < 10 (IV Loss 包含了 Log+Linear, 数值较大)
+    1: 10,    # Stage 1 (CV) 目标: 误差 < 5%
+    2: 16.0,   # Stage 2 (Long) 目标: 误差 < 10 (IV Loss 包含了 Log+Linear, 数值较大)
     3: 15.0,   # Stage 3 (Short)
     4: 15.0,   # Stage 4 (Narrow)
     5: 20.0,   # Stage 5 (Small)5
@@ -80,10 +80,10 @@ STAGE_THRESHOLDS = {
 # 原来的 STAGE_MILESTONES 现在的含义变成：
 # "如果到了这个轮次还没达标，也强制踢到下一关"
 STAGE_MAX_ITERS = {
-    1: 10,    # 稍微放宽一点上限
-    2: 30,
-    3: 30,
-    4: 30,
+    1: 5,    # 稍微放宽一点上限
+    2: 5,
+    3: 10,
+    4: 10,
     5: 30,
     6: 30
 }
