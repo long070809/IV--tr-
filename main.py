@@ -1,3 +1,5 @@
+import os
+os.environ["OMP_NUM_THREADS"] = "1" # <--- 必须放在最最前面！
 import sys
 import torch
 import numpy as np

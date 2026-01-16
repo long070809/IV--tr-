@@ -42,7 +42,7 @@ PARAM_MODULES = {
         'k3b':     (1.3, 2.0),         # Nom: 1.682 [cite: 774]
 
         # --- Mobility [cite: 776-777] ---
-        'u0':      (0.035, 0.055),     # Nom: 0.046
+        'u0':      (0.035, 0.065),     # Nom: 0.046
         'ua':      (-7.0e-10, -4.0e-10), # Nom: -5.72e-10
         'ub':      (2.0e-18, 5.0e-18), # Nom: 3.76e-18
         'uc':      (6.0e-11, 1.1e-10), # Nom: 8.80e-11
@@ -73,8 +73,8 @@ PARAM_MODULES = {
         # --- Vth Roll-off Physics ---
         'dvt0':    (10.0, 16.0),       # Nom: 13.54 [cite: 775]
         'dvt1':    (0.4, 0.8),         # Nom: 0.585 [cite: 775]
-        'dvt2':    (0.01, 0.04),       # Nom: 0.024 [cite: 776] (正值!)
-        'lpe0':    (8.0e-8, 1.2e-7),   # Nom: 1.01e-7 [cite: 775]
+        #'dvt2':    (0.01, 0.04),       # Nom: 0.024 [cite: 776] (正值!)
+        #'lpe0':    (8.0e-8, 1.2e-7),   # Nom: 1.01e-7 [cite: 775]
 
         # --- Geometry Scaling (Length Dependence) ---
         # 这里的范围是 mn5all.l 提取值的 +/- 50%
@@ -83,20 +83,20 @@ PARAM_MODULES = {
         'lvsat':   (2.0e-3, 5.0e-3),   
         
         # Vth 随 L 偏移 [cite: 773] "lvth0 = 2.146E-8"
-        'lvth0':   (1.0e-8, 3.0e-8),   
+        #'lvth0':   (1.0e-8, 3.0e-8),
         
         # Mobility 随 L 变化 [cite: 776] "lu0 = 8.735E-9"
         'lu0':     (5.0e-9, 1.2e-8),   
         
         # Ags 随 L 变化 [cite: 779] "lags = 1.5249E-7"
-        'lags':    (1.0e-7, 2.0e-7),   
+        'lags':    (1.0e-7, 2.0e-7),
         
         # K2 随 L 变化 [cite: 774] "lk2 = -6.629E-10"
-        'lk2':     (-8.0e-10, -4.0e-10), 
+        #'lk2':     (-8.0e-10, -4.0e-10),
         
         # 其他二级参数
-        'la0':     (-5.0e-7, -2.0e-7), # Nom: -3.59e-7 [cite: 779]
-        'lketa':   (-2.0e-8, -0.5e-8), # Nom: -1.29e-8 [cite: 780]
+        #'la0':     (-5.0e-7, -2.0e-7), # Nom: -3.59e-7 [cite: 779]
+        #'lketa':   (-2.0e-8, -0.5e-8), # Nom: -1.29e-8 [cite: 780]
         
         # Output Conductance [cite: 783]
         'pclm':    (0.12, 0.20),       # Nom: 0.160

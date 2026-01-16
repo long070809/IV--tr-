@@ -11,7 +11,7 @@ from pathlib import Path
 HSPICE_CMD = r"C:\synopsys\Hspice_P-2019.06-SP1-1\WIN64\hspice.exe" # 修改为你的真实路径
 MODEL_CARD_PATH = r"D:\DeskTop\mn5_spice\model_nmos.l" # 修改为你的真实模型路径
 
-USE_STAGE_WARMUP = False
+
 
 
 
@@ -27,7 +27,8 @@ USE_LHS_INIT = True          # LHS 初始化 (必须开启，否则无法利用�
 USE_INPUT_WARPING = True     # 输入空间扭曲 (处理非平稳目标函数)
 USE_TURBO_M = True           # TuRBO-m 多信赖域机制
 USE_GATEKEEPER = True        # 门神筛选 (物理约束拦截)
-
+USE_STAGE_WARMUP = False    #warm-up
+USE_ASPA_WARMUP = True
 # ================= 2. 运行参数 =================
 N_TRUST_REGIONS = 4         # 信赖域数量 (TuRBO-m 的 m)
 BATCH_SIZE = 2               # 并行 Batch 大小
@@ -69,10 +70,10 @@ SOFT_CONSTRAINT_PENALTY = 1000.0
 
 STAGE_THRESHOLDS = {
     1: 10,    # Stage 1 (CV) 目标: 误差 < 5%
-    2: 16.0,   # Stage 2 (Long) 目标: 误差 < 10 (IV Loss 包含了 Log+Linear, 数值较大)
-    3: 15.0,   # Stage 3 (Short)
-    4: 15.0,   # Stage 4 (Narrow)
-    5: 20.0,   # Stage 5 (Small)5
+    2: 10.0,   # Stage 2 (Long) 目标: 误差 < 10 (IV Loss 包含了 Log+Linear, 数值较大)
+    3: 8.0,   # Stage 3 (Short)
+    4: 8.0,   # Stage 4 (Narrow)
+    5: 8.0,   # Stage 5 (Small)5
     6: 15.0    # Stage 6 (Global)
 }
 
@@ -80,10 +81,10 @@ STAGE_THRESHOLDS = {
 # 原来的 STAGE_MILESTONES 现在的含义变成：
 # "如果到了这个轮次还没达标，也强制踢到下一关"
 STAGE_MAX_ITERS = {
-    1: 5,    # 稍微放宽一点上限
-    2: 5,
-    3: 10,
-    4: 10,
+    1: 10,    # 稍微放宽一点上限
+    2: 10,
+    3: 15,
+    4: 15,
     5: 30,
     6: 30
 }
@@ -106,6 +107,7 @@ KNN_NEIGHBORS = 50       # 保留离 TR 中心最近的 K 个点
 import torch
 
 # 自动检测 GPU
+'''
 if torch.cuda.is_available():
     DEVICE = torch.device("cuda")
     print(f"⚡ [Hardware] Using GPU: {torch.cuda.get_device_name(0)}")
@@ -115,3 +117,4 @@ else:
 
 # 确保数据类型是 float64 (Double)，这对 GP 的数值稳定性至关重要
 DTYPE = torch.double
+'''
