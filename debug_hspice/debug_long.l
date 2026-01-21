@@ -11,9 +11,9 @@
 +lmin = 0                      lmax = 1                      wmin = 0                      
 +wmax = 1                      
 ***** Process Parameter ***
-+epsrox = 3.9                  toxe = 1.60651e-08                   xj = 1.5E-7                   
-+gamma1 = 0                    gamma2 = 0                    ndep = 1.11085e+17                 
-+ngate = 8.26445e+19                     nsd = 1E20                    vbx = 0                       
++epsrox = 3.9                  toxe = 1.41869e-08                   xj = 1.5E-7                   
++gamma1 = 0                    gamma2 = 0                    ndep = 1.12546e+17                 
++ngate = 8.7073e+19                     nsd = 1E20                    vbx = 0                       
 +rsh = 8                       rshg = 0.4                    phin = 0                      
 ***** dW and dL Parameter ***
 +wint = -1.2e-07                      wl = 0                        wln = 1                       
@@ -27,9 +27,9 @@
 +dmcgt = 0                     dwj = 0                       xgw = 0                       
 +xgl = 0                       ngcon = 1                     
 ***** Vth Related  Parameter ***
-+vth0 = 0.740832                    lvth0 = 0                     wvth0 = -5e-09                     
-+vfb = -1                      k1 = 0.797349                     lk1 = 0                       
-+wk1 = 0                       k2 = 0.00571537                  lk2 = 0                       
++vth0 = 0.692661                    lvth0 = 0                     wvth0 = -5e-09                     
++vfb = -1                      k1 = 0.727242                     lk1 = 0                       
++wk1 = 0                       k2 = 0.00646383                  lk2 = 0                       
 +wk2 = 0                       k3 = 0                       lk3 = 0                       
 +wk3 = 0                       k3b = 0                       w0 = 0                   
 +lpe0 = 1.74E-7                lpeb = 0                      dvtp0 = 0                     
@@ -37,13 +37,13 @@
 +dvt2 = -0.032                 dvt0w = 0                     dvt1w = 5.3e+06                 
 +dvt2w = -0.032                vfbsdoff = 0                  
 ***** Mobility Related Parameter ***
-+u0 = 0.0600112                    lu0 = 5e-09                       wu0 = -5e-09                       
-+ua = -5.15732e-10                     lua = 0                       wua = 0                       
-+ub = 4.37333e-18                    lub = 0                       wub = 0                       
-+uc = 7.94537e-11                luc = 0                       wuc = 0                       
++u0 = 0.0603766                    lu0 = 5e-09                       wu0 = -5e-09                       
++ua = -5.95625e-10                     lua = 0                       wua = 0                       
++ub = 3.21793e-18                    lub = 0                       wub = 0                       
++uc = 8.38916e-11                luc = 0                       wuc = 0                       
 +vsat = 75000                    lvsat = 0.002                     wvsat = -0.01                     
-+a0 = 1.06724                        la0 = 0                       wa0 = 0                       
-+ags = 0.141835                       lags = 1e-07                      wags = 0                      
++a0 = 1.06249                        la0 = 0                       wa0 = 0                       
++ags = 0.146818                       lags = 1e-07                      wags = 0                      
 +b0 = 1.8e-07                        b1 = 0                        keta = -0.015                 
 +a1 = 0                        a2 = 1                        rdsw = 1200                      
 +lrdsw = 0                     wrdsw = 0                     rdswmin = 0                   
@@ -51,7 +51,7 @@
 +rswmin = 0                    prwb = 0                      prwg = 0.4                      
 +wr = 1                        
 ***** Subthreshold Related Parameter ***
-+voff = -0.106279                  voffl = 0                     minv = -0.3                      
++voff = -0.0964464                  voffl = 0                     minv = -0.3                      
 +nfactor = 1                   eta0 = 0.08                   etab = -0.07                  
 +dsub = 0.56                   cit = 0                       cdsc = 2.4E-4                 
 +cdscb = 0                     cdscd = 0                     
@@ -79,8 +79,8 @@
 ***** Capacitance Parameter ***
 +xpart = 0                     cgso = 0                      cgdo = 0                      
 +cgbo = 0                      ckappas = 0.6                 ckappad = 0.6                 
-+noff = 1.90322                      voffcv = -0.0823309                    acde = 0.313124                      
-+moin = 5.98865                     cgsl = 0                      cgdl = 0                      
++noff = 1.44481                      voffcv = -0.0501707                    acde = 0.496508                      
++moin = 6.04915                     cgsl = 0                      cgdl = 0                      
 ***** Souce/Drain Junction Diode Model Parameter ***
 +ijthsrev = 0.1                ijthdrev = 0.1                ijthsfwd = 0.1                
 +ijthdfwd = 0.1                xjbvs = 1                     xjbvd = 1                     

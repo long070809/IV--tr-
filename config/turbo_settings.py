@@ -29,6 +29,7 @@ USE_TURBO_M = True           # TuRBO-m 多信赖域机制
 USE_GATEKEEPER = True        # 门神筛选 (物理约束拦截)
 USE_STAGE_WARMUP = False    #warm-up
 USE_ASPA_WARMUP = True
+USE_ANN_SURROGATE = False
 # ================= 2. 运行参数 =================
 N_TRUST_REGIONS = 4         # 信赖域数量 (TuRBO-m 的 m)
 BATCH_SIZE = 2               # 并行 Batch 大小
@@ -81,9 +82,9 @@ STAGE_THRESHOLDS = {
 # 原来的 STAGE_MILESTONES 现在的含义变成：
 # "如果到了这个轮次还没达标，也强制踢到下一关"
 STAGE_MAX_ITERS = {
-    1: 10,    # 稍微放宽一点上限
-    2: 10,
-    3: 15,
+    1: 100,    # 稍微放宽一点上限
+    2: 30,
+    3: 30,
     4: 15,
     5: 30,
     6: 30

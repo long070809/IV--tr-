@@ -11,9 +11,9 @@
 +lmin = 0                      lmax = 1                      wmin = 0                      
 +wmax = 1                      
 ***** Process Parameter ***
-+epsrox = 3.9                  toxe = 1.60739e-08                   xj = 1.5E-7                   
-+gamma1 = 0                    gamma2 = 0                    ndep = 1.092e+17                 
-+ngate = 8.96806e+19                     nsd = 1E20                    vbx = 0                       
++epsrox = 3.9                  toxe = 1.41884e-08                   xj = 1.5E-7                   
++gamma1 = 0                    gamma2 = 0                    ndep = 1.1276e+17                 
++ngate = 8.08816e+19                     nsd = 1E20                    vbx = 0                       
 +rsh = 8                       rshg = 0.4                    phin = 0                      
 ***** dW and dL Parameter ***
 +wint = -1.2e-07                      wl = 0                        wln = 1                       
@@ -27,7 +27,7 @@
 +dmcgt = 0                     dwj = 0                       xgw = 0                       
 +xgl = 0                       ngcon = 1                     
 ***** Vth Related  Parameter ***
-+vth0 = 0.7                    lvth0 = 0                     wvth0 = -5e-09                     
++vth0 = 0.658716                    lvth0 = 0                     wvth0 = -5e-09                     
 +vfb = -1                      k1 = 0.7                     lk1 = 0                       
 +wk1 = 0                       k2 = 0.005                  lk2 = 0                       
 +wk2 = 0                       k3 = 0                       lk3 = 0                       
@@ -79,8 +79,8 @@
 ***** Capacitance Parameter ***
 +xpart = 0                     cgso = 0                      cgdo = 0                      
 +cgbo = 0                      ckappas = 0.6                 ckappad = 0.6                 
-+noff = 1.42432                      voffcv = -0.057688                    acde = 0.439306                      
-+moin = 6.20713                     cgsl = 0                      cgdl = 0                      
++noff = 1.26718                      voffcv = -0.0421611                    acde = 0.500193                      
++moin = 5.90952                     cgsl = 0                      cgdl = 0                      
 ***** Souce/Drain Junction Diode Model Parameter ***
 +ijthsrev = 0.1                ijthdrev = 0.1                ijthsfwd = 0.1                
 +ijthdfwd = 0.1                xjbvs = 1                     xjbvd = 1                     
@@ -121,4 +121,3 @@
 +wku0 = 0                      pku0 = 0                      lkvth0 = 0                    
 +wkvth0 = 0                    pkvth0 = 0                    stk2 = 0                      
 +lodk2 = 1                     steta0 = 0                    lodeta0 = 1                   
-
