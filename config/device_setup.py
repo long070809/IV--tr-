@@ -62,7 +62,7 @@ PARAM_MODULES = {
         #'eta0':    (0.06, 0.10),       # Nom: 0.08
         
         # --- Series Res & Parasitics [cite: 785] ---
-        'rdsw':    (1300.0, 2000.0),   # Nom: 1646.0 (注意你之前的800太低了)
+        #'rdsw':    (1300.0, 2000.0),   # Nom: 1646.0 (注意你之前的800太低了)
         #'prwg':    (0.4, 0.8),         # Nom: 0.6
     },
 
@@ -196,35 +196,68 @@ MEAS_FILES = {
     'cv_macro': 'MX_mn5_cgg_T25_die1.mea'
 }
 
-# ================= 6. 阶段里程碑 =================
-# [Fix] 增加了逗号，防止 SyntaxError
-'''
-STAGE_MILESTONES = {
-    1: 30,    # 0-30轮: 修CV
-    2: 60,    # 31-60轮: 专注修地基 (长沟道)
-    3: 90,    # 61-90轮: 专注修墙面 (短沟道)
-    4: 120,   # 91-120轮: 专注窄沟道
-    5: 150,   # 121-150轮: 专注小尺寸
-    #6: 300    # 151+轮: 全局
-}
-'''
-STAGE_THRESHOLDS = {
-    1: 5.0,    # Stage 1 (CV) 目标: 误差 < 5%
-    2: 10.0,   # Stage 2 (Long) 目标: 误差 < 10 (IV Loss 包含了 Log+Linear, 数值较大)
-    3: 15.0,   # Stage 3 (Short)
-    4: 15.0,   # Stage 4 (Narrow)
-    5: 20.0,   # Stage 5 (Small)
-    #6: 15.0    # Stage 6 (Global)
-}
 
-# [修改] 阶段强制切换红线 (Hard Stop)
-# 原来的 STAGE_MILESTONES 现在的含义变成：
-# "如果到了这个轮次还没达标，也强制踢到下一关"
-STAGE_MAX_ITERS = {
-    1: 50,    # 稍微放宽一点上限
-    2: 100,
-    3: 150,
-    4: 200,
-    5: 250,
-    #6: 500
+'''
+EXTRACTION_STAGES_CV = [
+    {
+        "name": "Stage_CV_Main",
+        "description": "提取氧化层厚度和掺杂浓度",
+        # 这里的参数列表直接从 PARAM_MODULES 取，避免手写出错
+        "active_params": list(PARAM_MODULES['cv_macro'].keys()),
+        "target_curves": ["cgg", "cgd", "cgs"], # 假设你的 driver 能识别这些 key
+        "loss_mode": "linear",
+        "max_iters": 60, # CV 比较平滑，60次足够
+        "trust_region_scale": 0.2 # CV 比较简单，可以胆子大一点
+    }
+]
+'''
+# --- 任务 2: IV 长沟道提取流水线 (你之前的 EXTRACTION_STAGES) ---
+# 目标: 确定 Vth, Mobility, Vsat
+EXTRACTION_STAGES_IV_LONG = [
+    # Step 1: 亚阈值 (修门)
+    {
+        "name": "Stage_1_Subthreshold",
+        "description": "提取阈值电压 Vth0 和 亚阈值斜率",
+        # 显式指定参数，确保物理意义解耦
+        "active_params": ["vth0", "nfactor", "voff", "k1", "k2"],
+        "target_curves": ["idvg_low"],
+        "loss_mode": "log",       # 重点！
+        "max_iters": 50,
+        "trust_region_scale": 0.1
+    },
+    # Step 2: 线性区 (修路)
+    {
+        "name": "Stage_2_Linear",
+        "description": "提取迁移率 U0 和 UA/UB",
+        "active_params": ["u0", "ua", "ub", "uc", ],
+        # 注意: 此时 Stage 1 的参数会被自动锁定(Fixed)
+        "target_curves": ["idvg_low"],
+        "loss_mode": "linear",
+        "max_iters": 80,
+        "trust_region_scale": 0.1
+    },
+    # Step 3: 饱和区 (修水管)
+    {
+        "name": "Stage_3_Saturation",
+        "description": "提取饱和速度 Vsat 和 输出电导",
+        "active_params": ["vsat", "a0", "ags", "keta"],
+        "target_curves": ["idvd", "idvg_high"],
+        "loss_mode": "linear",
+        "max_iters": 100,
+        "trust_region_scale": 0.1
+    },
+    # Step 4: 全局微调 (软系留)
+    {
+        "name": "Stage_4_Global_Polish",
+        "description": "全局微调，消除分步误差",
+        "active_params": list(PARAM_MODULES['long'].keys()), # 激活所有长沟道参数
+        "target_curves": ["all"],         # 同时看 IdVg 和 IdVd
+        "loss_mode": "weighted",          # 综合 Log 和 Linear 误差
+        "max_iters": 50,
+        "trust_region_scale": 0.05        # ⚠️ 极小半径，防止跑飞
+    }
+]
+PIPELINES = {
+    #'cv': EXTRACTION_STAGES_CV,
+    'iv_long': EXTRACTION_STAGES_IV_LONG
 }

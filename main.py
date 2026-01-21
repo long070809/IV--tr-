@@ -1,126 +1,168 @@
+# -*- coding: utf-8 -*-
 import os
-os.environ["OMP_NUM_THREADS"] = "1" # <--- 必须放在最最前面！
-import sys
-import torch
-import numpy as np
-import re
-from pathlib import Path
+os.environ["OMP_NUM_THREADS"] = "1"
 
-# 导入
-from config.turbo_settings import *
-from config.device_setup import PARAM_NAMES, PARAM_BOUNDS_DICT
+import torch
+from tqdm import tqdm
+from pathlib import Path
+import sys
+import math
+
+sys.path.append(str(Path(__file__).resolve().parent))
+
+from config.device_setup import (
+    PARAM_BOUNDS_DICT,
+    PARAM_NAMES,
+    EXTRACTION_STAGES_IV_LONG,
+)
+from config.turbo_settings import DEVICE, DTYPE, BATCH_SIZE
+
 from data.data_manager import DataManager
 from spice.spice_driver import SpiceDriver
-from optimizer.turbo_agent import TurboAgent
+from optimizer.turbo_agent import HeterogeneousTurboAgent
+
+PARAM_BOUNDS = PARAM_BOUNDS_DICT
+
+OUTPUT_DIR = Path("./extraction_results")
+OUTPUT_DIR.mkdir(exist_ok=True)
 
 
-def denormalize_params(normalized_tensor):
-    """反归一化工具"""
-    lower_bounds = []
-    upper_bounds = []
-    for name in PARAM_NAMES:
-        if name in PARAM_BOUNDS_DICT:
-            lb, ub = PARAM_BOUNDS_DICT[name]
-        else:
-            lb, ub = 0.0, 1.0
-        lower_bounds.append(lb)
-        upper_bounds.append(ub)
-    lbs = np.array(lower_bounds)
-    ubs = np.array(upper_bounds)
+def normalize_params(phys_dict, active_names):
+    vals = []
+    for name in active_names:
+        low, high = PARAM_BOUNDS[name]
+        p_val = phys_dict.get(name, (low + high) / 2.0)
+        norm = (p_val - low) / (high - low + 1e-30)
+        norm = max(0.0, min(1.0, norm))
+        vals.append(norm)
+    return torch.tensor([vals], dtype=DTYPE, device=DEVICE)
 
-    if torch.is_tensor(normalized_tensor):
-        vals = normalized_tensor.detach().cpu().numpy().flatten()
-    else:
-        vals = np.array(normalized_tensor).flatten()
 
-    physical_vals = lbs + vals * (ubs - lbs)
-    return dict(zip(PARAM_NAMES, physical_vals))
+def denormalize_params(norm_tensor, active_names):
+    if not torch.is_tensor(norm_tensor):
+        norm_tensor = torch.tensor(norm_tensor, dtype=DTYPE, device=DEVICE)
+    norm_np = norm_tensor.detach().cpu().numpy().flatten()
+    out = {}
+    for i, name in enumerate(active_names):
+        low, high = PARAM_BOUNDS[name]
+        out[name] = float(low + norm_np[i] * (high - low))
+    return out
 
 
 def main():
-    print("==================================================")
-    print("   TuRBO-m + SPSA-Guided Staged Optimization")
-    print("==================================================")
+    print("=" * 60)
+    print(">>> [Main] BSIM Parameter Extraction Pipeline Start")
+    print(f"    DEVICE: {DEVICE}")
+    print("=" * 60 + "\n")
 
-    # 1. 准备数据和驱动
+    # 1) 数据
     dm = DataManager()
     dm.load_all_data()
+    if hasattr(dm, "build_iv_splits_12"):
+        dm.build_iv_splits_12(export_csv=False)
 
+    # 2) Driver
     driver = SpiceDriver(dm)
-    agent = TurboAgent(driver)
 
-    # 2. 初始化 (Stage 1 LHS)
-    # 这会运行 N_INIT 次仿真，建立初始 CV 模型
-    agent.init_samples()
+    # 3) 初始全局参数池（物理值）
+    current_best_params = {k: (v[0] + v[1]) / 2.0 for k, v in PARAM_BOUNDS.items()}
 
-    # 3. 优化主循环
-    print("\n>>> Starting Optimization Loop...")
+    # 4) 分阶段优化
+    for stage_idx, stage_cfg in enumerate(EXTRACTION_STAGES_IV_LONG):
+        stage_name = stage_cfg["name"]
+        active_names = stage_cfg["active_params"]
+        target_curves = stage_cfg["target_curves"]
+        max_iters = int(stage_cfg["max_iters"])
 
-    # [修改点] 不再手动计数，直接以真实数据量为准
-    # 也不再手动调用 SDR，全部交给 TurboAgent 内部处理
-    while len(agent.train_Y) < MAX_EVALS:
+        print(f"\n>>> 🚀 Stage [{stage_idx + 1}/{len(EXTRACTION_STAGES_IV_LONG)}]: {stage_name}")
+        print(f"    - Active ({len(active_names)}): {active_names}")
+        print(f"    - Curves: {target_curves}")
+
+        dim = len(active_names)
+        bounds_tensor = torch.zeros((2, dim), dtype=DTYPE, device=DEVICE)
+        bounds_tensor[1] = 1.0
+
+        agent = HeterogeneousTurboAgent(
+            bounds=bounds_tensor,
+            active_param_names=active_names,
+            n_trust_regions=4,
+            batch_size=BATCH_SIZE
+        )
+
+        # ✅ Warm center
+        center_norm = normalize_params(current_best_params, active_names)
+        print(f"    🔥 Warm Center (Norm): {[f'{x:.3f}' for x in center_norm[0].tolist()]}")
+
+        # ✅ 对齐检查：你要求 main 必须有
+        # driver.run_stage 需要支持 debug_align=True，并返回 result['align']（dict or float）
         try:
-            # Agent 内部会自动处理：
-            # 1. 判断是否切 Stage
-            # 2. 如果切 Stage，自动跑 SPSA 预热
-            # 3. 跑 TuRBO 迭代
-            agent.step()
-
-        except KeyboardInterrupt:
-            print("\n⚠️ User interrupted.")
-            break
+            pre = driver.run_stage(current_best_params, stage=stage_cfg, debug_align=True)
+            if isinstance(pre, dict) and "align" in pre:
+                print(f"    ✅ [AlignCheck] {pre['align']}")
+            else:
+                print("    ⚠️ [AlignCheck] run_stage 没返回 align 信息，请在 driver.run_stage 增加 align_ratio 输出。")
         except Exception as e:
-            # 打印完整的错误堆栈，方便调试
-            import traceback
-            traceback.print_exc()
-            print(f"\n❌ Error: {e}")
-            break
+            print(f"    ⚠️ [AlignCheck] run_stage(debug_align=True) 调用失败: {e}")
+            print("    ⚠️ 你必须先保证：run_stage 能跑通且返回对齐信息。")
 
-    # 4. 保存最佳结果
-    print("\n===========================================")
-    print("🏆 Optimization Finished!")
-    print("===========================================")
+        # ✅ 预算修复：每轮 ask() 会生成 n_tr * batch_size 个点
+        sims_per_loop = agent.total_batch
+        n_loops = max(1, math.ceil(max_iters / sims_per_loop))
 
-    if len(agent.train_Y) == 0: return
+        pbar = tqdm(range(n_loops), desc=f"Optimizing {stage_name}")
 
-    # 找到历史最佳点 (注意 train_Y 存的是负 Loss，越大越好)
-    best_idx = agent.train_Y.argmax().item()
-    best_loss = -agent.train_Y[best_idx].item()
-    raw_best_tensor = agent.train_X[best_idx]
+        best_stage_loss = 1e30
+        best_stage_rms = 100.0
 
-    print(f"🌟 Final Best Loss: {best_loss:.6e}")
-    print(f"🌟 Total Evals: {len(agent.train_Y)}")
+        for _ in pbar:
+            # A) ask
+            candidates_norm = agent.ask(x_center=center_norm)
 
-    # 反归一化
-    best_params_dict = denormalize_params(raw_best_tensor)
+            # B) eval batch
+            batch_obj = []  # maximize obj = -loss
+            for i in range(candidates_norm.shape[0]):
+                cand_phys = denormalize_params(candidates_norm[i], active_names)
 
-    # 打印前10个重要参数
-    print("\n📝 Best Parameters (Top 10 preview):")
-    count = 0
-    for k, v in best_params_dict.items():
-        if count < 10: print(f"  {k:<10}: {v:.6g}")
-        count += 1
-    if count >= 10: print("  ...")
+                sim_params_dict = current_best_params.copy()
+                sim_params_dict.update(cand_phys)
 
-    # 5. 生成最终 Model Card (.l 文件)
-    if not Path(MODEL_CARD_PATH).exists():
-        print(f"❌ Error: Model template not found at {MODEL_CARD_PATH}")
-        return
+                # ✅ 关键：run_stage 建议直接吃“物理 dict”，不要再拼 full_param_vector
+                result = driver.run_stage(sim_params_dict, stage=stage_cfg, debug_align=False)
 
-    raw_model_content = Path(MODEL_CARD_PATH).read_text(encoding='utf-8', errors='ignore')
-    final_content = raw_model_content
+                loss_val = float(result["loss"])
+                rms_val = float(result.get("rms", 100.0))
+                obj = -loss_val
+                batch_obj.append(obj)
 
-    # 正则替换参数值
-    for key, val in best_params_dict.items():
-        # 匹配 key = val 或 key=val，不区分大小写
-        pattern = re.compile(fr"(\b{key}\b\s*=\s*)(['\"]?[\d\.\+\-eE]+['\"]?)", re.IGNORECASE)
-        if pattern.search(final_content):
-            final_content = pattern.sub(fr"\g<1>{val:.6g}", final_content)
+                if loss_val < best_stage_loss:
+                    best_stage_loss = loss_val
+                    best_stage_rms = rms_val
+                    current_best_params.update(cand_phys)
 
-    # 保存文件
-    output_path = Path("final_best_model.l")
-    output_path.write_text(final_content, encoding='utf-8')
-    print(f"\n✅ Final Model Saved: {output_path.resolve()}")
+                    pbar.set_postfix({
+                        "Loss": f"{loss_val:.4f}",
+                        "RMS": f"{rms_val:.2f}%"
+                    })
+
+            # C) tell
+            batch_Y = torch.tensor(batch_obj, dtype=DTYPE, device=DEVICE).view(-1, 1)
+            agent.tell(candidates_norm, batch_Y)
+
+        # stage end
+        print(f"    ✅ {stage_name} 完成 | Loss={best_stage_loss:.4f}, RMS={best_stage_rms:.2f}%")
+
+        ckpt_path = OUTPUT_DIR / f"best_params_{stage_name}.pt"
+        torch.save(current_best_params, ckpt_path)
+        with open(OUTPUT_DIR / f"best_params_{stage_name}.txt", "w", encoding="utf-8") as f:
+            for k, v in current_best_params.items():
+                f.write(f"{k} = {v}\n")
+
+    print("\n" + "=" * 60)
+    print("🏆 >>> 全部流程结束！")
+    print(f"    最终参数已保存至: {OUTPUT_DIR}")
+    print("=" * 60)
+    for k, v in current_best_params.items():
+        print(f"  {k}: {v:.6g}")
 
 
 if __name__ == "__main__":

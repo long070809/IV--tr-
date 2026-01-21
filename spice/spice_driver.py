@@ -1,196 +1,96 @@
 # -*- coding: utf-8 -*-
 import numpy as np
-import torch
 import pandas as pd
-from config.device_setup import GEOMETRIES, PARAM_NAMES, PARAM_BOUNDS_DICT
-from config.turbo_settings import DEVICE
-from spice.spice_runner import run_simulation
+from pathlib import Path
 
-# [配置] 标称值锚点
-PARAM_NOMINALS = {
-    'dvt0': 13.54, 'dvt1': 0.58, 'dvt2': -0.032,
-    'eta0': 0.08, 'etab': -0.07, 'dsub': 0.56,
-    'pclm': 1.3, 'pdiblc1': 0.39, 'pdiblc2': 0.0086,
-    'rdsw': 1200.0,
-    'k3': 0.0, 'k3b': 0.0, 'w0': 0.0,
-    'dwg': 0.0, 'dwb': 0.0,
-    'dvt0w': 0.0, 'dvt1w': 5.3e6, 'dvt2w': -0.032
-}
+from config.device_setup import GEOMETRIES, PARAM_NAMES, PARAM_BOUNDS_DICT
+from spice.spice_runner import run_simulation
 
 
 class SpiceDriver:
     def __init__(self, data_manager):
         self.dm = data_manager
+        # debug 对齐输出目录
+        self.align_dir = Path("./debug_align")
+        self.align_dir.mkdir(parents=True, exist_ok=True)
 
-    def _clamp_params_by_config(self, params_dict):
-        clamped_params = params_dict.copy()
-        for key, val in params_dict.items():
-            if key in PARAM_BOUNDS_DICT:
-                low, high = PARAM_BOUNDS_DICT[key]
-                clamped_params[key] = np.clip(val, low, high)
-        return clamped_params
+    # -------------------------
+    # 基础：参数钳位
+    # -------------------------
+    def _clamp_params_dict(self, params_dict):
+        out = dict(params_dict)
+        for k, v in list(out.items()):
+            if k in PARAM_BOUNDS_DICT:
+                lo, hi = PARAM_BOUNDS_DICT[k]
+                out[k] = float(np.clip(v, lo, hi))
+        return out
 
-    def _vector_to_dict(self, vector):
-        if torch.is_tensor(vector):
-            norm_vals = vector.detach().cpu().numpy().flatten()
-        else:
-            norm_vals = np.array(vector).flatten()
-
-        lbs, ubs = [], []
-        for name in PARAM_NAMES:
-            l, u = PARAM_BOUNDS_DICT.get(name, (0.0, 1.0))
-            lbs.append(l)
-            ubs.append(u)
-
-        phys_vals = np.array(lbs) + norm_vals * (np.array(ubs) - np.array(lbs))
-        return dict(zip(PARAM_NAMES, phys_vals))
-
-    def run_multidelity(self, params_vector, fidelity='high', active_tasks=None):
+    # -------------------------
+    # 核心：对齐 + loss（IV）
+    # -------------------------
+    def _align_and_score_iv(self, sim_df, meas_df, loss_mode="weighted", round_ndigits=3):
         """
-        [Debug Enhanced] 集成了 Softmax 聚合与详细日志
+        返回: loss, rms(%), align_ratio, merged_df
         """
-        raw_params = self._vector_to_dict(params_vector)
-        base_params = self._clamp_params_by_config(raw_params)
+        if sim_df is None or sim_df.empty or meas_df is None or meas_df.empty:
+            return 1e6, 100.0, 0.0, pd.DataFrame()
 
-        tasks = []
-        if active_tasks is None:
-            tasks = list(GEOMETRIES.keys())
+        sim = sim_df.copy()
+        meas = meas_df.copy()
+
+        # 统一列名
+        sim.columns = [c.strip().upper() for c in sim.columns]
+        meas.columns = [c.strip().upper() for c in meas.columns]
+
+        # 必备列
+        for c in ["VGS", "VDS", "VBS", "ID"]:
+            if c not in sim.columns:
+                sim[c] = 0.0
+            if c not in meas.columns:
+                meas[c] = 0.0
+
+        # round 以提升 merge 成功率
+        for k in ["VGS", "VDS", "VBS"]:
+            sim[k] = sim[k].astype(float).round(round_ndigits)
+            meas[k] = meas[k].astype(float).round(round_ndigits)
+
+        sim = sim.rename(columns={"ID": "ID_SIM"})
+        meas = meas.rename(columns={"ID": "ID_MEAS"})
+
+        merged = pd.merge(meas, sim, on=["VGS", "VDS", "VBS"], how="inner")
+
+        align_ratio = float(len(merged) / max(len(meas), 1))
+
+        if merged.empty:
+            return 1e6, 100.0, 0.0, merged
+
+        y_meas = merged["ID_MEAS"].astype(float).values
+        y_sim = merged["ID_SIM"].astype(float).values
+
+        # RMS（KPI）
+        mask = np.abs(y_meas) > 1e-10
+        if np.sum(mask) > 3:
+            rel = (y_sim[mask] - y_meas[mask]) / y_meas[mask]
+            rms = float(np.sqrt(np.mean(rel ** 2)) * 100.0)
+            rms = min(rms, 100.0)
         else:
-            valid_tasks = [t for t in active_tasks if t in GEOMETRIES]
-            if not valid_tasks and active_tasks:
-                print(f"❌ [Driver Error] Request '{active_tasks}' NOT found in GEOMETRIES.")
-                return {'loss': 1e6, 'rms': 100.0, 'features': {}, 'breakdown': {'error': 1e6}}
-            tasks = valid_tasks
+            rms = 100.0
 
-        loss_breakdown = {}
-        feature_cache = {}
-        weighted_errors_list = []
-        rms_list = []
+        # loss（优化目标，后续你会重写，这里先给一个稳定版本）
+        eps = 1e-18
+        It = 1e-6
 
-        for geo_key in tasks:
-            geo_config = GEOMETRIES[geo_key].copy()
-            geo_config['name'] = geo_key
-            sim_params = base_params.copy()
-
-            # --- 物理锚定逻辑 (保持不变) ---
-            short_noise = ['dvt0', 'dvt1', 'dvt2', 'eta0', 'etab', 'dsub', 'pclm', 'pdiblc1', 'pdiblc2', 'rdsw']
-            narrow_noise = ['k3', 'k3b', 'w0', 'dwg', 'dwb']
-            small_noise = ['dvt0w', 'dvt1w', 'dvt2w']
-
-            keys_to_reset = []
-            if 'cv' in geo_key.lower() or 'long' in geo_key.lower():
-                keys_to_reset = short_noise + narrow_noise + small_noise
-            elif 'short' in geo_key.lower():
-                keys_to_reset = narrow_noise + small_noise
-            elif 'narrow' in geo_key.lower():
-                keys_to_reset = short_noise + small_noise
-
-            for k in keys_to_reset:
-                if k in PARAM_NOMINALS:
-                    sim_params[k] = PARAM_NOMINALS[k]
-
-            # --- 运行仿真 ---
-            meas_df = self.dm.get_data(geo_key)
-            if meas_df is None or meas_df.empty:
-                loss_breakdown[geo_key] = 1e6
-                weighted_errors_list.append(1e6)
-                continue
-
-            rename_map = {'Ids': 'ID', 'Cgg': 'CGG', 'Y': 'CGG', 'vgs': 'VGS', 'vds': 'VDS', 'vbs': 'VBS'}
-            meas_df.rename(columns=rename_map, inplace=True)
-            is_cv = 'cv' in geo_key.lower()
-            if is_cv and 'CGG' not in meas_df.columns and 'Y' in meas_df.columns: meas_df['CGG'] = meas_df['Y']
-            if not is_cv and 'ID' not in meas_df.columns and 'Y' in meas_df.columns: meas_df['ID'] = meas_df['Y']
-
-            sim_df = run_simulation(sim_params, geo_config)
-
-            # --- 计算 Loss 和 RMS ---
-            if sim_df.empty:
-                task_loss, task_rms = 10000.0, 100.0
-            else:
-                # 返回两个值：task_loss (Hybrid, 用于优化), task_rms (百分比, 用于考核)
-                task_loss, task_rms = self._calculate_loss(sim_df, meas_df, geo_key)
-
-            loss_breakdown[geo_key] = task_loss
-            loss_breakdown[f"{geo_key}_RMS"] = task_rms
-            rms_list.append(task_rms)
-
-            weight = geo_config.get('weight', 1.0)
-            weighted_errors_list.append(task_loss * weight)
-
-            if geo_key == 'long' and not sim_df.empty:
-                feature_cache = self._extract_features(sim_df)
-
-        # --- Softmax 聚合 Loss ---
-        total_loss = 0.0
-        if weighted_errors_list:
-            err_tensor = torch.tensor(weighted_errors_list, dtype=torch.float32, device=DEVICE)
-            beta = 10.0
-            softmax_val = (1.0 / beta) * torch.logsumexp(beta * err_tensor, dim=0)
-            alpha = 0.1
-            linear_sum = err_tensor.sum()
-            total_loss = softmax_val + alpha * linear_sum
-            total_loss = total_loss.item()
-
-        current_rms = max(rms_list) if rms_list else 100.0
-        if not feature_cache: feature_cache = {'SS': 70.0, 'min_gm': 1e-6}
-
-        return {
-            'loss': total_loss,
-            'features': feature_cache,
-            'breakdown': loss_breakdown,
-            'rms': current_rms
-        }
-
-    def _calculate_loss(self, sim_df, meas_df, geo_key):
-        is_cv = 'cv' in geo_key.lower() or 'CGG' in meas_df.columns
-        target_col = 'CGG' if is_cv else 'ID'
-
-        if target_col not in sim_df.columns: return 1e6, 100.0
-
-        potential_bias = ['VGS', 'VDS', 'VBS']
-        on_keys = [c for c in potential_bias if c in sim_df.columns and c in meas_df.columns]
-
-        if not on_keys:
-            min_len = min(len(sim_df), len(meas_df))
-            y_sim = sim_df[target_col].values[:min_len]
-            y_meas = meas_df[target_col].values[:min_len]
+        if loss_mode == "log":
+            a = np.log10(np.abs(y_sim) + eps)
+            b = np.log10(np.abs(y_meas) + eps)
+            loss = float(np.sqrt(np.mean((a - b) ** 2)) * 40.0)
+        elif loss_mode == "linear":
+            denom = np.maximum(np.abs(y_meas), It)
+            rel = np.abs(y_sim - y_meas) / denom
+            rel = np.clip(rel, 0.0, 5.0)
+            loss = float(np.sqrt(np.mean(rel ** 2)) * 40.0)
         else:
-            meas_aligned = meas_df.copy()
-            sim_aligned = sim_df.copy()
-            for k in on_keys:
-                meas_aligned[k] = meas_aligned[k].round(3)
-                sim_aligned[k] = sim_aligned[k].round(3)
-
-            meas_col, sim_col = f"{target_col}_meas", f"{target_col}_sim"
-            meas_aligned.rename(columns={target_col: meas_col}, inplace=True)
-            sim_aligned.rename(columns={target_col: sim_col}, inplace=True)
-
-            merged = pd.merge(meas_aligned, sim_aligned, on=on_keys, how='inner')
-            if merged.empty: return 1e6, 100.0
-            y_meas = merged[meas_col].values
-            y_sim = merged[sim_col].values
-
-        # --- RMS 计算 (KPI) ---
-        if is_cv:
-            meas_range = np.max(np.abs(y_meas)) - np.min(np.abs(y_meas)) + 1e-15
-            rmse_val = np.sqrt(np.mean((y_sim - y_meas) ** 2))
-            rms_percent = (rmse_val / meas_range) * 100.0
-        else:
-            mask = np.abs(y_meas) > 1e-10
-            if np.sum(mask) > 0:
-                rel_error = (y_sim[mask] - y_meas[mask]) / y_meas[mask]
-                rms_percent = np.sqrt(np.mean(rel_error ** 2)) * 100.0
-                rms_percent = min(rms_percent, 100.0)
-            else:
-                rms_percent = 100.0
-
-        # --- Optimization Loss 计算 (Hybrid) ---
-        if is_cv:
-            opt_loss = rms_percent
-        else:
-            eps = 1e-18
-            It = 1e-6
+            # weighted / hybrid：亚阈值更看 log，高电流更看相对误差
             val_meas = np.abs(y_meas) + eps
             val_sim = np.abs(y_sim) + eps
 
@@ -202,34 +102,127 @@ class SpiceDriver:
             w = 1.0 / (1.0 + np.exp(-(np.log10(val_meas) - np.log10(It)) / tau))
             per_point = (1.0 - w) * (log_diff ** 2) + w * (rel ** 2)
 
-            opt_loss = np.sqrt(np.mean(per_point)) * 40.0
+            loss = float(np.sqrt(np.mean(per_point)) * 40.0)
 
-        return opt_loss, rms_percent
+        return loss, rms, align_ratio, merged
 
-    def _extract_features(self, df):
-        # ... (保持原来的 feature extraction 代码不变) ...
-        feats = {'SS': 70.0, 'min_gm': 1e-6}
-        try:
-            if 'VGS' not in df.columns or 'ID' not in df.columns: return feats
-            if 'VDS' in df.columns:
-                min_vds = df['VDS'].min()
-                target_df = df[abs(df['VDS'] - min_vds) < 0.01].copy()
+    # -------------------------
+    # ✅ 新增：run_stage（你 main 里要用的）
+    # -------------------------
+    def run_stage(self, sim_params_dict, stage, debug_align=False):
+        """
+        sim_params_dict: 物理参数 dict（主程序传进来的）
+        stage: device_setup 里的 stage_cfg（含 active_params/target_curves/loss_mode）
+        debug_align: True 时输出对齐 csv（你要求 main 必须检查对齐）
+        """
+        # 1) 参数钳位
+        if not isinstance(sim_params_dict, dict):
+            raise TypeError("run_stage 现在只接受 dict 形式的物理参数（key=参数名, val=物理值）")
+        params = self._clamp_params_dict(sim_params_dict)
+
+        stage_name = stage.get("name", "Stage")
+        target_curves = stage.get("target_curves", ["all"])
+        loss_mode = stage.get("loss_mode", "weighted")
+
+        # 2) 选择几何（默认 long；你后续做 short/narrow/small 时可以在 stage 里加 geo_keys）
+        geo_keys = stage.get("geo_keys", ["long"])
+        # 兜底：如果你 stage 没写 geo_keys，但 long 不存在，就自动用所有 IV 几何
+        if not geo_keys or any(g not in GEOMETRIES for g in geo_keys):
+            geo_keys = [k for k in GEOMETRIES.keys() if "cv" not in k.lower()]
+
+        # 3) 解析要跑的曲线
+        curves = []
+        if "all" in target_curves:
+            curves = ["idvg_low", "idvg_high", "idvd"]
+        else:
+            for c in target_curves:
+                s = str(c).lower()
+                if "idvg_low" in s:
+                    curves.append("idvg_low")
+                elif "idvg_high" in s or "idvg_high_vd" in s:
+                    curves.append("idvg_high")
+                elif "idvd" in s:
+                    curves.append("idvd")
+        curves = list(dict.fromkeys(curves))  # 去重保持顺序
+        if not curves:
+            curves = ["idvg_low"]
+
+        # 4) 确保测量拆分存在
+        if not hasattr(self.dm, "iv12") or not isinstance(self.dm.iv12, dict) or len(self.dm.iv12) == 0:
+            if hasattr(self.dm, "build_iv_splits_12"):
+                self.dm.build_iv_splits_12(export_csv=False)
             else:
-                target_df = df.copy()
-            target_df = target_df.drop_duplicates(subset=['VGS'])
-            target_df = target_df.sort_values('VGS')
-            id_val = target_df['ID'].abs().values
-            vgs = target_df['VGS'].values
-            if len(vgs) < 5: return feats
-            gm = np.gradient(id_val, vgs)
-            feats['min_gm'] = np.min(gm)
-            sub_mask = (id_val > 1e-10) & (id_val < 1e-7)
-            if np.sum(sub_mask) > 3:
-                log_id = np.log10(id_val[sub_mask])
-                sub_vgs = vgs[sub_mask]
-                slope = np.polyfit(sub_vgs, log_id, 1)[0]
-                if slope > 0:
-                    feats['SS'] = (1.0 / slope) * 1000.0
-        except Exception:
-            pass
-        return feats
+                raise RuntimeError("DataManager 没有 iv12，也没有 build_iv_splits_12()，无法按曲线对齐。")
+
+        breakdown = {}
+        align_info = {}
+        loss_list = []
+        rms_list = []
+
+        # 5) 逐几何、逐曲线调用 HSpice（三网表）
+        for geo in geo_keys:
+            if geo not in GEOMETRIES:
+                continue
+
+            geo_cfg = dict(GEOMETRIES[geo])
+            geo_cfg["name"] = geo  # 给 runner 用来命名 debug
+
+            for curve in curves:
+                meas_key = f"{curve}_{geo}"
+                meas_df = self.dm.iv12.get(meas_key)
+
+                # 没有这份测量曲线就跳过
+                if meas_df is None or meas_df.empty:
+                    breakdown[f"{meas_key}"] = {"loss": 1e6, "rms": 100.0, "align": 0.0, "pts": 0}
+                    loss_list.append(1e6)
+                    rms_list.append(100.0)
+                    align_info[meas_key] = 0.0
+                    continue
+
+                # ✅ 关键：每条曲线跑一个网表（你想要的调用关系）
+                sim_df = run_simulation(params, geo_cfg, mode="IV", iv_task=curve)
+
+                loss, rms, align_ratio, merged = self._align_and_score_iv(
+                    sim_df, meas_df, loss_mode=loss_mode, round_ndigits=3
+                )
+
+                # 加权（可按几何权重）
+                w = float(GEOMETRIES[geo].get("weight", 1.0))
+                loss_list.append(loss * w)
+                rms_list.append(rms)
+                align_info[meas_key] = align_ratio
+
+                breakdown[meas_key] = {
+                    "loss": float(loss),
+                    "rms": float(rms),
+                    "align": float(align_ratio),
+                    "pts": int(len(merged))
+                }
+
+                # debug 导出
+                if debug_align:
+                    tag = f"{stage_name}_{meas_key}".replace("/", "_").replace("\\", "_")
+                    try:
+                        meas_df.to_csv(self.align_dir / f"{tag}_MEAS.csv", index=False)
+                        sim_df.to_csv(self.align_dir / f"{tag}_SIM.csv", index=False)
+                        merged.to_csv(self.align_dir / f"{tag}_MERGED.csv", index=False)
+                    except Exception:
+                        pass
+
+        # 6) 汇总
+        if not loss_list:
+            total_loss = 1e6
+        else:
+            # 已经乘了权重，做一个简单平均（你后续会重写）
+            total_loss = float(np.mean(loss_list))
+
+        total_rms = float(max(rms_list)) if rms_list else 100.0
+
+        # 给 main 用的 align 输出：你可以打印这个
+        # 也可以自己改成平均 align
+        return {
+            "loss": total_loss,
+            "rms": total_rms,
+            "align": align_info,
+            "breakdown": breakdown
+        }
