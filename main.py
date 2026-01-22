@@ -7,6 +7,7 @@ from tqdm import tqdm
 from pathlib import Path
 import sys
 import math
+import re
 
 sys.path.append(str(Path(__file__).resolve().parent))
 
@@ -15,7 +16,7 @@ from config.device_setup import (
     PARAM_NAMES,
     EXTRACTION_STAGES_IV_LONG,
 )
-from config.turbo_settings import DEVICE, DTYPE, BATCH_SIZE
+from config.turbo_settings import DEVICE, DTYPE, BATCH_SIZE, MODEL_CARD_PATH
 
 from data.data_manager import DataManager
 from spice.spice_driver import SpiceDriver
@@ -25,6 +26,64 @@ PARAM_BOUNDS = PARAM_BOUNDS_DICT
 
 OUTPUT_DIR = Path("./extraction_results")
 OUTPUT_DIR.mkdir(exist_ok=True)
+
+
+# =========================================================
+# helper 1) 从模板 .l 读出标称参数（作为 base）
+# =========================================================
+def load_params_from_model_card(model_card_path, param_names):
+    """
+    从 BSIM 模型卡(.l)里把 param_names 对应的数值读出来，形成 dict。
+    读不到的返回 None（后面再用 bounds 中点兜底）。
+    """
+    path = Path(model_card_path)
+    if not path.exists():
+        print(f"⚠️ [ModelCard] 模板不存在: {path}")
+        return {name: None for name in param_names}
+
+    text = path.read_text(encoding="utf-8", errors="ignore")
+    out = {}
+
+    for name in param_names:
+        # 兼容开头、空格、换行、+ continuation 等
+        pat = re.compile(
+            rf"(?:^|\s|\+)\s*{re.escape(name)}\s*=\s*([-+]?\d+(?:\.\d*)?(?:[eE][-+]?\d+)?)",
+            re.IGNORECASE
+        )
+        m = pat.search(text)
+        out[name] = float(m.group(1)) if m else None
+
+    return out
+
+
+# =========================================================
+# helper 2) 写回模型卡：只替换指定参数（others 保持模板原样）
+# =========================================================
+def save_model_card_from_template(template_path, output_path, params_to_write):
+    """
+    params_to_write: dict {param_name: value}
+    只替换模板中能匹配到的参数项，其他内容不动。
+    """
+    template_path = Path(template_path)
+    if not template_path.exists():
+        print(f"❌ [ModelCard] 模板不存在，无法保存: {template_path}")
+        return
+
+    content = template_path.read_text(encoding="utf-8", errors="ignore")
+
+    replaced = 0
+    for key, val in params_to_write.items():
+        pattern = re.compile(
+            rf"(\b{re.escape(key)}\b\s*=\s*)(['\"]?[-+]?\d+(?:\.\d*)?(?:[eE][-+]?\d+)?['\"]?)",
+            re.IGNORECASE
+        )
+        if pattern.search(content):
+            content = pattern.sub(rf"\g<1>{val:.6g}", content)
+            replaced += 1
+
+    Path(output_path).write_text(content, encoding="utf-8")
+    print(f"\n✅ [ModelCard] Saved: {Path(output_path).resolve()}")
+    print(f"✅ [ModelCard] Replaced params: {replaced}/{len(params_to_write)}")
 
 
 def normalize_params(phys_dict, active_names):
@@ -64,8 +123,27 @@ def main():
     # 2) Driver
     driver = SpiceDriver(dm)
 
+    # =========================================================
     # 3) 初始全局参数池（物理值）
-    current_best_params = {k: (v[0] + v[1]) / 2.0 for k, v in PARAM_BOUNDS.items()}
+    #    ✅ 改成：优先从模板 .l 读取标称值；读不到再用 bounds 中点兜底
+    # =========================================================
+    model_base = load_params_from_model_card(MODEL_CARD_PATH, PARAM_NAMES)
+    current_best_params = {}
+    for name in PARAM_NAMES:
+        if model_base.get(name) is not None:
+            current_best_params[name] = model_base[name]
+        else:
+            low, high = PARAM_BOUNDS[name]
+            current_best_params[name] = (low + high) / 2.0
+
+    # =========================================================
+    # 记录：本 pipeline 真正“参与优化”的参数集合（active_params 并集）
+    # 用于最终写 .l、最终打印、最终保存
+    # =========================================================
+    optimized_keys = []
+    for s in EXTRACTION_STAGES_IV_LONG:
+        optimized_keys += list(s.get("active_params", []))
+    optimized_keys = sorted(set(optimized_keys))
 
     # 4) 分阶段优化
     for stage_idx, stage_cfg in enumerate(EXTRACTION_STAGES_IV_LONG):
@@ -94,7 +172,6 @@ def main():
         print(f"    🔥 Warm Center (Norm): {[f'{x:.3f}' for x in center_norm[0].tolist()]}")
 
         # ✅ 对齐检查：你要求 main 必须有
-        # driver.run_stage 需要支持 debug_align=True，并返回 result['align']（dict or float）
         try:
             pre = driver.run_stage(current_best_params, stage=stage_cfg, debug_align=True)
             if isinstance(pre, dict) and "align" in pre:
@@ -105,10 +182,15 @@ def main():
             print(f"    ⚠️ [AlignCheck] run_stage(debug_align=True) 调用失败: {e}")
             print("    ⚠️ 你必须先保证：run_stage 能跑通且返回对齐信息。")
 
-        # ✅ 预算修复：每轮 ask() 会生成 n_tr * batch_size 个点
-        sims_per_loop = agent.total_batch
-        n_loops = max(1, math.ceil(max_iters / sims_per_loop))
+        # ✅ 预算修复：每轮 ask() 会生成多少点？
+        # 兼容你不同版本的 agent：优先用 agent.total_batch，否则用 n_trust_regions*batch_size，否则用 4*BATCH_SIZE
+        sims_per_loop = getattr(agent, "total_batch", None)
+        if sims_per_loop is None:
+            ntr = getattr(agent, "n_trust_regions", 4)
+            bs = getattr(agent, "batch_size", BATCH_SIZE)
+            sims_per_loop = int(ntr) * int(bs)
 
+        n_loops = max(1, math.ceil(max_iters / sims_per_loop))
         pbar = tqdm(range(n_loops), desc=f"Optimizing {stage_name}")
 
         best_stage_loss = 1e30
@@ -116,6 +198,7 @@ def main():
 
         for _ in pbar:
             # A) ask
+            # 让 agent 自己决定是否用 warm start。我们这里每轮都传中心也没问题（你想强控制就这样）
             candidates_norm = agent.ask(x_center=center_norm)
 
             # B) eval batch
@@ -126,7 +209,7 @@ def main():
                 sim_params_dict = current_best_params.copy()
                 sim_params_dict.update(cand_phys)
 
-                # ✅ 关键：run_stage 建议直接吃“物理 dict”，不要再拼 full_param_vector
+                # ✅ 关键：run_stage 直接吃“物理 dict”
                 result = driver.run_stage(sim_params_dict, stage=stage_cfg, debug_align=False)
 
                 loss_val = float(result["loss"])
@@ -151,18 +234,36 @@ def main():
         # stage end
         print(f"    ✅ {stage_name} 完成 | Loss={best_stage_loss:.4f}, RMS={best_stage_rms:.2f}%")
 
+        # =========================================================
+        # ✅ Checkpoint：只保存 optimized_keys（避免“看起来像所有参数都参与了优化”的误解）
+        # =========================================================
         ckpt_path = OUTPUT_DIR / f"best_params_{stage_name}.pt"
-        torch.save(current_best_params, ckpt_path)
+        torch.save({k: current_best_params[k] for k in optimized_keys}, ckpt_path)
+
         with open(OUTPUT_DIR / f"best_params_{stage_name}.txt", "w", encoding="utf-8") as f:
-            for k, v in current_best_params.items():
-                f.write(f"{k} = {v}\n")
+            for k in optimized_keys:
+                f.write(f"{k} = {current_best_params[k]}\n")
+
+    # =========================================================
+    # ✅ 最终保存：写一个 .l，只替换“本 pipeline 优化过的参数集合”
+    # =========================================================
+    final_l_path = OUTPUT_DIR / "final_best_long_only.l"
+    final_params_to_write = {k: current_best_params[k] for k in optimized_keys}
+    save_model_card_from_template(
+        template_path=MODEL_CARD_PATH,
+        output_path=final_l_path,
+        params_to_write=final_params_to_write
+    )
 
     print("\n" + "=" * 60)
     print("🏆 >>> 全部流程结束！")
-    print(f"    最终参数已保存至: {OUTPUT_DIR}")
+    print(f"    最终结果已保存至: {OUTPUT_DIR}")
+    print("    - final_best_long_only.l (只写回本 pipeline 优化过的参数)")
     print("=" * 60)
-    for k, v in current_best_params.items():
-        print(f"  {k}: {v:.6g}")
+
+    print("\n✅ Final Optimized Params (only keys used in this pipeline):")
+    for k in optimized_keys:
+        print(f"  {k}: {current_best_params[k]:.6g}")
 
 
 if __name__ == "__main__":

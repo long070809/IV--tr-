@@ -1,17 +1,16 @@
 # -*- coding: utf-8 -*-
+# optimizer/turbo_agent.py
+
 import math
 import torch
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from botorch.models import SingleTaskGP
-from botorch.fit import fit_gpytorch_mll
-from botorch.models.transforms import Standardize
+from botorch.models.transforms import Standardize, Warp
 from gpytorch.mlls import ExactMarginalLogLikelihood
-from gpytorch.kernels import MaternKernel, ScaleKernel
-from gpytorch.priors import GammaPrior
+from botorch import fit_gpytorch_mll
 from botorch.acquisition import qUpperConfidenceBound, qLogExpectedImprovement
 from botorch.optim import optimize_acqf
 
-# ✅ 用你工程里的统一配置（不要自己重新定义 DEVICE/DTYPE）
 from config.turbo_settings import DEVICE, DTYPE
 
 
@@ -19,100 +18,263 @@ from config.turbo_settings import DEVICE, DTYPE
 class TurboState:
     dim: int
     batch_size: int
+    role: str = "LogEI"      # "Greedy", "UCB", "LogEI", "Thompson"
     length: float = 0.8
     length_min: float = 0.05
     length_max: float = 1.6
     failure_counter: int = 0
-    failure_tolerance: int = 4
     success_counter: int = 0
+    failure_tolerance: int = 4
     success_tolerance: int = 2
     best_value: float = -float("inf")
-    role: str = "LogEI"  # "Greedy", "UCB", "LogEI", "Thompson"
-
-    # ✅ 每个 TR 自己的训练集（你要“独立”就必须这样）
-    train_X: torch.Tensor = field(default_factory=lambda: torch.empty(0, 1))
-    train_Y: torch.Tensor = field(default_factory=lambda: torch.empty(0, 1))
-    model: object = None
-    center: torch.Tensor = None  # (D,) in [0,1]
 
 
 class HeterogeneousTurboAgent:
     """
-    4 个异构 Trust Region，每个 TR 自己维护 train_X/train_Y/model（更接近“独立 TR”）。
-    ask() 输出顺序固定：TR1 的 q 点 + TR2 的 q 点 + TR3 的 q 点 + TR4 的 q 点
-    tell() 按这个顺序切片更新各 TR。
+    ✅ 4 个 Trust Region + 同一个 GP 共享记忆（避免重复采样）
+    ✅ warmup 结束后，一定使用 GP + (Greedy/UCB/LogEI/Thompson) portfolio
+    ✅ 提供 total_batch，兼容你的 main 预算计算
     """
-    def __init__(self, bounds, active_param_names, n_trust_regions=4, batch_size=1):
-        self.bounds = bounds.to(DEVICE).to(DTYPE)  # (2, D)
-        self.dim = bounds.shape[1]
-        self.param_names = active_param_names
-        self.n_trust_regions = n_trust_regions
-        self.batch_size = batch_size
 
-        self.trust_regions = []
+    def __init__(self, bounds, active_param_names, n_trust_regions=4, batch_size=1, seed=0):
+        torch.manual_seed(seed)
+
+        self.bounds = bounds.to(device=DEVICE, dtype=DTYPE)   # (2, D) in [0,1]
+        self.dim = int(bounds.shape[1])
+        self.param_names = list(active_param_names)
+        self.n_trust_regions = int(n_trust_regions)
+        self.batch_size = int(batch_size)
+
+        # ✅ 关键：必须有 train_X / train_Y（你报错就是这里缺了）
+        self.train_X = torch.empty((0, self.dim), dtype=DTYPE, device=DEVICE)
+        self.train_Y = torch.empty((0, 1), dtype=DTYPE, device=DEVICE)
+
+        # GP model
+        self.model = None
+
+        # warmup 阈值：至少 max(4, 2*dim) 个点后再拟合 GP 更稳
+        self.warmup_n = max(4, 2 * self.dim)
+
+        # 4 个异构 TR
         roles = ["Greedy", "UCB", "LogEI", "Thompson"]
-
-        for i in range(n_trust_regions):
+        self.trust_regions = []
+        for i in range(self.n_trust_regions):
             role = roles[i % len(roles)]
-            tr = TurboState(dim=self.dim, batch_size=batch_size, role=role)
-
+            tr = TurboState(dim=self.dim, batch_size=self.batch_size, role=role)
+            # 角色初始半径微调
             if role == "Greedy":
                 tr.length = 0.25
             elif role == "UCB":
                 tr.length = 1.00
-            elif role == "Thompson":
-                tr.length = 0.60
             else:
                 tr.length = 0.80
-
-            tr.train_X = torch.empty((0, self.dim), dtype=DTYPE, device=DEVICE)
-            tr.train_Y = torch.empty((0, 1), dtype=DTYPE, device=DEVICE)
             self.trust_regions.append(tr)
 
-        # 记录 ask() 的切片，tell() 用来分发
-        self._last_slices = None
+        # 供 main 计算预算用
+        self.total_batch = self.n_trust_regions * self.batch_size
 
-    @property
-    def total_batch(self):
-        return self.n_trust_regions * self.batch_size
-
+    # =========================================================
+    # Public API
+    # =========================================================
     def tell(self, x_new, y_new):
         """
-        x_new: (total_batch, D), y_new: (total_batch, 1) 这里 y_new 必须是“要最大化”的值（例如 -Loss）
+        x_new: (N, D) in [0,1]
+        y_new: (N, 1) objective to MAXIMIZE (你在 main 里喂的是 -loss)
         """
         if not torch.is_tensor(x_new):
             x_new = torch.tensor(x_new, dtype=DTYPE, device=DEVICE)
         if not torch.is_tensor(y_new):
             y_new = torch.tensor(y_new, dtype=DTYPE, device=DEVICE)
-        if y_new.ndim == 1:
-            y_new = y_new.view(-1, 1)
 
-        assert x_new.shape[0] == y_new.shape[0], "x_new/y_new batch 不一致"
-        assert self._last_slices is not None, "tell() 前必须先 ask()"
+        x_new = x_new.to(device=DEVICE, dtype=DTYPE)
+        y_new = y_new.to(device=DEVICE, dtype=DTYPE).view(-1, 1)
 
-        # ✅ 按 TR 分发更新
-        for tr_idx, (st, ed) in enumerate(self._last_slices):
-            tr = self.trust_regions[tr_idx]
-            xs = x_new[st:ed]
-            ys = y_new[st:ed]
+        self.train_X = torch.cat([self.train_X, x_new], dim=0)
+        self.train_Y = torch.cat([self.train_Y, y_new], dim=0)
 
-            tr.train_X = torch.cat([tr.train_X, xs], dim=0)
-            tr.train_Y = torch.cat([tr.train_Y, ys], dim=0)
+        # 更新 TR 状态（expand/shrink）
+        self._update_trust_regions(y_new)
 
-            # 更新 best / center
-            bmax = ys.max().item()
-            if bmax > tr.best_value + 1e-3 * (abs(tr.best_value) + 1.0):
+        # warmup 够了再拟合 GP
+        if self.train_X.shape[0] >= self.warmup_n:
+            self._fit_gp_model()
+
+    def ask(self, x_center=None):
+        """
+        返回 (n_trust_regions*batch_size, D) 的候选点（归一化空间）
+        x_center: (1, D) 用于 warm start / 强制以当前最优为中心
+        """
+        # 1) warmup：数据太少，先在中心附近抖动
+        if self.train_X.shape[0] < self.warmup_n:
+            return self._warm_start(x_center)
+
+        # 2) 确保 GP 已训练
+        if self.model is None:
+            self._fit_gp_model()
+
+        # 3) 全局最优作为共享中心（TR 共享记忆的关键）
+        best_idx = int(torch.argmax(self.train_Y).item())
+        global_center = self.train_X[best_idx].detach()
+
+        # 4) 每个 TR 按角色生成一批点
+        cands = []
+        for tr in self.trust_regions:
+            cand_tr = self._propose_for_tr(tr, global_center)
+            cands.append(cand_tr)
+
+        cand = torch.cat(cands, dim=0)
+
+        # 5) 去重：避免 TR 之间 / batch 内重复采样
+        cand = self._deduplicate(cand)
+
+        return cand
+
+    # =========================================================
+    # GP
+    # =========================================================
+    def _fit_gp_model(self):
+        # 标准化输出
+        outcome_tf = Standardize(m=1)
+
+        # 输入扭曲（可选但推荐：更适合非平稳）
+        input_tf = Warp(indices=list(range(self.dim)))
+
+        self.model = SingleTaskGP(
+            train_X=self.train_X,
+            train_Y=self.train_Y,
+            input_transform=input_tf,
+            outcome_transform=outcome_tf
+        ).to(device=DEVICE, dtype=DTYPE)
+
+        mll = ExactMarginalLogLikelihood(self.model.likelihood, self.model)
+        fit_gpytorch_mll(mll)
+
+    # =========================================================
+    # Candidate generation
+    # =========================================================
+    def _propose_for_tr(self, tr: TurboState, center: torch.Tensor):
+        """
+        用 TR 的长度 + GP lengthscale 做各向异性边界，再按角色选 acquisition。
+        """
+        D = self.dim
+
+        # lengthscale -> weights（短 lengthscale 更敏感，探索范围更小）
+        ls = None
+        try:
+            ls = self.model.covar_module.base_kernel.lengthscale.detach().view(-1)
+        except Exception:
+            ls = torch.ones(D, dtype=DTYPE, device=DEVICE)
+
+        # 变成 “敏感度” 权重：w ~ 1/ls
+        w = 1.0 / (ls + 1e-6)
+        w = w / (w.mean() + 1e-12)
+        w = w / math.sqrt(D)
+
+        # TR box
+        half = (tr.length / 2.0)
+        tr_lb = torch.clamp(center - half / w, 0.0, 1.0)
+        tr_ub = torch.clamp(center + half / w, 0.0, 1.0)
+
+        # acquisition by role
+        if tr.role == "Greedy":
+            acq = qUpperConfidenceBound(self.model, beta=0.05)
+        elif tr.role == "UCB":
+            acq = qUpperConfidenceBound(self.model, beta=4.0)
+        elif tr.role == "Thompson":
+            # 用随机 beta 的 UCB 近似 TS（更稳，不容易数值炸）
+            beta = float(torch.empty(1).uniform_(6.0, 12.0).item())
+            acq = qUpperConfidenceBound(self.model, beta=beta)
+        else:  # LogEI
+            acq = qLogExpectedImprovement(self.model, best_f=self.train_Y.max())
+
+        # optimize acq
+        # 注意：raw_samples/restarts 不要太大，否则你 HSpice 会被拖死
+        cand, _ = optimize_acqf(
+            acq_function=acq,
+            bounds=torch.stack([tr_lb, tr_ub]),
+            q=tr.batch_size,
+            num_restarts=6,
+            raw_samples=128,
+            options={"maxiter": 60},
+        )
+        return cand
+
+    def _warm_start(self, x_center=None):
+        """
+        warmup：输出 total_batch 个点
+        - 1 个中心
+        - 其余围绕中心抖动
+        """
+        if x_center is None:
+            center = torch.full((1, self.dim), 0.5, dtype=DTYPE, device=DEVICE)
+        else:
+            if not torch.is_tensor(x_center):
+                x_center = torch.tensor(x_center, dtype=DTYPE, device=DEVICE)
+            center = x_center.view(1, -1).to(device=DEVICE, dtype=DTYPE)
+
+        N = self.total_batch
+        if N <= 1:
+            return center
+
+        noise = (torch.rand((N - 1, self.dim), dtype=DTYPE, device=DEVICE) - 0.5) * 0.20
+        neigh = torch.clamp(center + noise, 0.0, 1.0)
+        return torch.cat([center, neigh], dim=0)
+
+    def _deduplicate(self, X):
+        """
+        避免重复点：如果与历史点或 batch 内点太近，做轻微 jitter
+        """
+        if X.shape[0] <= 1:
+            return X
+
+        eps = 1e-3
+        hist = self.train_X.detach() if self.train_X.shape[0] > 0 else None
+
+        out = []
+        for i in range(X.shape[0]):
+            x = X[i].clone()
+
+            def _too_close(z, Y):
+                d = torch.norm(Y - z.view(1, -1), dim=1)
+                return bool((d < eps).any().item())
+
+            # 最多 jitter 10 次
+            for _ in range(10):
+                bad = False
+                if hist is not None and _too_close(x, hist):
+                    bad = True
+                if len(out) > 0:
+                    Yb = torch.stack(out, dim=0)
+                    if _too_close(x, Yb):
+                        bad = True
+                if not bad:
+                    break
+                jitter = (torch.rand_like(x) - 0.5) * 0.02
+                x = torch.clamp(x + jitter, 0.0, 1.0)
+
+            out.append(x)
+
+        return torch.stack(out, dim=0)
+
+    # =========================================================
+    # Trust region update
+    # =========================================================
+    def _update_trust_regions(self, y_batch):
+        """
+        同步更新：这批里只要出现更好值，就算“成功”
+        """
+        batch_best = float(y_batch.max().item())
+
+        for tr in self.trust_regions:
+            if batch_best > tr.best_value + 1e-6:
                 tr.success_counter += 1
                 tr.failure_counter = 0
-                tr.best_value = bmax
-                # 把本段最优点作为 TR center
-                local_best_i = torch.argmax(ys).item()
-                tr.center = xs[local_best_i].detach().clone()
+                tr.best_value = batch_best
             else:
                 tr.success_counter = 0
                 tr.failure_counter += 1
 
-            # 调整半径
+            # expand/shrink
             if tr.success_counter >= tr.success_tolerance:
                 tr.length = min(tr.length * 2.0, tr.length_max)
                 tr.success_counter = 0
@@ -120,126 +282,4 @@ class HeterogeneousTurboAgent:
                 tr.length = max(tr.length / 2.0, tr.length_min)
                 tr.failure_counter = 0
 
-            # 训练该 TR 的 GP（点太少就不训）
-            if tr.train_X.shape[0] >= max(6, 2 * self.dim):
-                tr.model = self._fit_gp_model(tr.train_X, tr.train_Y)
-
-    def _min_dist(self, x, X):
-        # x: (1, d), X: (n, d)
-        if X is None or X.numel() == 0:
-            return float("inf")
-        d = torch.cdist(x, X).min().item()
-        return d
-
-    def ask(self, x_center=None):
-        # 1) 初期数据太少：warm start（但不要永远卡在这里）
-        #    建议至少攒够 2*d 个点再 GP（经验值）
-        if self.train_X.shape[0] < max(4, 2 * self.dim):
-            return self._generate_warm_start(x_center)
-
-        # 2) 确保 GP 已训练
-        if self.model is None:
-            self._fit_gp_model()
-
-        # 3) 全局最优作为中心
-        best_idx = self.train_Y.argmax()
-        global_center = self.train_X[best_idx].detach()
-
-        # 4) 跨 TR 通信：本轮 pending
-        X_pending = torch.empty((0, self.dim), dtype=DTYPE, device=DEVICE)
-
-        candidates = []
-        for tr in self.trust_regions:
-            cand = self._generate_candidate_for_tr(tr, global_center, X_pending)
-
-            # 5) 额外去重：与历史点 + pending 过近就强制扰动/重采样
-            min_dist_hist = self._min_dist(cand, self.train_X)
-            min_dist_pend = self._min_dist(cand, X_pending)
-            if min(min_dist_hist, min_dist_pend) < 0.01:
-                # 直接随机一个（也可以循环重试 optimize）
-                noise = (torch.rand_like(cand) - 0.5) * 0.2 * tr.length
-                cand = torch.clamp(cand + noise, 0.0, 1.0)
-
-            candidates.append(cand)
-            X_pending = torch.cat([X_pending, cand], dim=0)
-
-        return torch.cat(candidates, dim=0)
-
-    # ------------------------ GP / Candidate ------------------------
-
-    def _fit_gp_model(self, train_X, train_Y):
-        """
-        ✅ 用 outcome_transform=Standardize：这样 acquisition 的 best_f 用原尺度即可，不会错标尺
-        """
-        covar_module = ScaleKernel(
-            MaternKernel(
-                nu=2.5,
-                ard_num_dims=self.dim,
-                lengthscale_prior=GammaPrior(3.0, 6.0),
-            )
-        )
-        model = SingleTaskGP(
-            train_X=train_X,
-            train_Y=train_Y,
-            covar_module=covar_module,
-            outcome_transform=Standardize(m=1),
-        )
-        mll = ExactMarginalLogLikelihood(model.likelihood, model)
-        fit_gpytorch_mll(mll)
-        return model
-
-    def _generate_candidate_for_tr(self, tr, center, X_pending):
-        weights = self.model.covar_module.base_kernel.lengthscale.squeeze().detach()
-        weights = weights / weights.mean()
-        weights = weights / math.sqrt(self.dim)
-
-        tr_lb = torch.clamp(center - weights * tr.length / 2.0, 0.0, 1.0)
-        tr_ub = torch.clamp(center + weights * tr.length / 2.0, 0.0, 1.0)
-
-        if tr.role == "Greedy":
-            acq = qUpperConfidenceBound(self.model, beta=0.01, X_pending=X_pending)
-        elif tr.role == "UCB":
-            acq = qUpperConfidenceBound(self.model, beta=4.0, X_pending=X_pending)
-        elif tr.role == "Thompson":
-            acq = qUpperConfidenceBound(self.model, beta=10.0, X_pending=X_pending)
-        else:
-            acq = qLogExpectedImprovement(self.model, best_f=self.train_Y.max(), X_pending=X_pending)
-
-        cand, _ = optimize_acqf(
-            acq_function=acq,
-            bounds=torch.stack([tr_lb, tr_ub]),
-            q=self.batch_size,
-            num_restarts=8,
-            raw_samples=128,
-            options={"batch_limit": 4, "maxiter": 50},
-        )
-        return cand
-
-    def _rand_in_tr(self, center, length, q=1):
-        noise = (torch.rand((q, self.dim), dtype=DTYPE, device=DEVICE) - 0.5) * length
-        x = torch.clamp(center.view(1, -1) + noise, 0.0, 1.0)
-        return x
-
-    def _generate_warm_start_for_tr(self, tr: TurboState, x_center):
-        """
-        ✅ 保证每个 TR 返回 q=batch_size 个点
-        """
-        if x_center is None:
-            base = torch.ones((1, self.dim), dtype=DTYPE, device=DEVICE) * 0.5
-        else:
-            if not torch.is_tensor(x_center):
-                x_center = torch.tensor(x_center, dtype=DTYPE, device=DEVICE)
-            base = x_center.view(1, -1)
-
-        # 初始化 center
-        if tr.center is None:
-            tr.center = base.view(-1).detach().clone()
-
-        # 第一个点：center；其余点：小扰动
-        q = self.batch_size
-        if q == 1:
-            return base
-
-        noise = (torch.rand((q - 1, self.dim), dtype=DTYPE, device=DEVICE) - 0.5) * 0.1
-        neigh = torch.clamp(base + noise, 0.0, 1.0)
-        return torch.cat([base, neigh], dim=0)
+            tr.length = float(max(tr.length, tr.length_min))

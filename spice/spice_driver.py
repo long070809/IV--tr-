@@ -25,6 +25,94 @@ class SpiceDriver:
                 out[k] = float(np.clip(v, lo, hi))
         return out
 
+    def _align_and_report(
+            self,
+            meas_df: pd.DataFrame,
+            sim_df: pd.DataFrame,
+            y_meas: str,
+            y_sim: str,
+            bias_cols=("VGS", "VDS", "VBS"),
+            round_nd=3,
+            tag="",
+            verbose=True,
+            max_show_missing=5,
+    ):
+        """
+        返回 merged_df + stats，并在 verbose=True 时打印对齐日志
+        """
+        stats = {
+            "tag": tag,
+            "meas_n": 0, "sim_n": 0, "merged_n": 0,
+            "hit_ratio": 0.0,
+            "dup_meas": 0, "dup_sim": 0,
+            "missing_meas_n": 0, "missing_sim_n": 0,
+            "missing_meas_examples": [],
+            "missing_sim_examples": [],
+        }
+
+        if meas_df is None or sim_df is None or meas_df.empty or sim_df.empty:
+            if verbose:
+                print(
+                    f"    ❌ [Align] {tag} empty df: meas_empty={meas_df is None or meas_df.empty}, sim_empty={sim_df is None or sim_df.empty}")
+            return pd.DataFrame(), stats
+
+        # 1) 拷贝 & 只保留必要列
+        need_meas = list(bias_cols) + [y_meas]
+        need_sim = list(bias_cols) + [y_sim]
+        m = meas_df[need_meas].copy()
+        s = sim_df[need_sim].copy()
+
+        # 2) rounding：避免 0.0500000007 这种导致 merge 掉点
+        for c in bias_cols:
+            m[c] = m[c].astype(float).round(round_nd)
+            s[c] = s[c].astype(float).round(round_nd)
+
+        # 3) 统计重复点（同一 bias 出现多次）
+        m_dup = m.duplicated(subset=bias_cols).sum()
+        s_dup = s.duplicated(subset=bias_cols).sum()
+        stats["dup_meas"] = int(m_dup)
+        stats["dup_sim"] = int(s_dup)
+
+        # 4) 去重（保留第一条），否则 merge 会膨胀
+        m = m.drop_duplicates(subset=bias_cols, keep="first")
+        s = s.drop_duplicates(subset=bias_cols, keep="first")
+
+        # 5) merge 对齐
+        merged = pd.merge(
+            m.rename(columns={y_meas: f"{y_meas}_meas"}),
+            s.rename(columns={y_sim: f"{y_sim}_sim"}),
+            on=list(bias_cols),
+            how="inner",
+        )
+
+        stats["meas_n"] = int(len(m))
+        stats["sim_n"] = int(len(s))
+        stats["merged_n"] = int(len(merged))
+        stats["hit_ratio"] = float(len(merged) / max(len(m), 1))
+
+        # 6) 找缺失点示例（非常有用）
+        if len(merged) < len(m) or len(merged) < len(s):
+            meas_keys = set(map(tuple, m[list(bias_cols)].values.tolist()))
+            sim_keys = set(map(tuple, s[list(bias_cols)].values.tolist()))
+            miss_meas = list(meas_keys - sim_keys)
+            miss_sim = list(sim_keys - meas_keys)
+            stats["missing_meas_n"] = int(len(miss_meas))
+            stats["missing_sim_n"] = int(len(miss_sim))
+            stats["missing_meas_examples"] = miss_meas[:max_show_missing]
+            stats["missing_sim_examples"] = miss_sim[:max_show_missing]
+
+        if verbose:
+            print(
+                f"    ✅ [Align] {tag}: meas={stats['meas_n']} sim={stats['sim_n']} merged={stats['merged_n']} "
+                f"hit={stats['hit_ratio']:.3f} | dup(meas/sim)={stats['dup_meas']}/{stats['dup_sim']}"
+            )
+            if stats["missing_meas_n"] > 0:
+                print(f"       ↳ missing_in_sim: {stats['missing_meas_n']} ex={stats['missing_meas_examples']}")
+            if stats["missing_sim_n"] > 0:
+                print(f"       ↳ missing_in_meas: {stats['missing_sim_n']} ex={stats['missing_sim_examples']}")
+
+        return merged, stats
+
     # -------------------------
     # 核心：对齐 + loss（IV）
     # -------------------------
