@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 import os
-os.environ["OMP_NUM_THREADS"] = "1"
+
 
 import torch
 from tqdm import tqdm
@@ -8,7 +8,9 @@ from pathlib import Path
 import sys
 import math
 import re
-
+import concurrent.futures
+import multiprocessing
+torch.set_num_threads(multiprocessing.cpu_count())
 sys.path.append(str(Path(__file__).resolve().parent))
 
 from config.device_setup import (
@@ -16,7 +18,7 @@ from config.device_setup import (
     PARAM_NAMES,
     EXTRACTION_STAGES_IV_LONG,
 )
-from config.turbo_settings import DEVICE, DTYPE, BATCH_SIZE, MODEL_CARD_PATH
+from config.turbo_settings import DEVICE, DTYPE, BATCH_SIZE, MODEL_CARD_PATH,MAX_WORKERS
 
 from data.data_manager import DataManager
 from spice.spice_driver import SpiceDriver
@@ -41,7 +43,7 @@ def load_params_from_model_card(model_card_path, param_names):
         print(f"⚠️ [ModelCard] 模板不存在: {path}")
         return {name: None for name in param_names}
 
-    text = path.read_text(encoding="utf-8", errors="ignore")
+    text = path.read_text(encoding="utf-8", errors="ignore") #把文件读成字符串
     out = {}
 
     for name in param_names:
@@ -90,7 +92,7 @@ def normalize_params(phys_dict, active_names):
     vals = []
     for name in active_names:
         low, high = PARAM_BOUNDS[name]
-        p_val = phys_dict.get(name, (low + high) / 2.0)
+        p_val = phys_dict.get(name, (low + high) / 5.0)
         norm = (p_val - low) / (high - low + 1e-30)
         norm = max(0.0, min(1.0, norm))
         vals.append(norm)
@@ -106,6 +108,48 @@ def denormalize_params(norm_tensor, active_names):
         low, high = PARAM_BOUNDS[name]
         out[name] = float(low + norm_np[i] * (high - low))
     return out
+
+
+# main.py 需要导入这两个库
+import time
+import threading
+
+
+def evaluate_one_candidate(args):
+    """
+    Worker Function: 增加并行调试日志
+    """
+    cand_phys, base_params, driver, stage_cfg = args
+
+    # 1. 获取当前线程的名字 (例如 Thread-1, Thread-2...)
+    t_name = threading.current_thread().name
+    # 简写一下名字，方便看 (例如 T1, T2)
+    short_name = t_name.replace("ThreadPoolExecutor-0_", "T")
+
+    sim_params = base_params.copy()
+    sim_params.update(cand_phys)
+
+    # 记录开始时间
+    start_time = time.time()
+    # 打印开始信号 (用 >>> 表示开始)
+    print(f"  >>> [{short_name}] Start Sim")
+
+    # --- 真正跑仿真的地方 ---
+    # 注意：debug_align=False 是必须的，防止多线程写同一个 debug 文件冲突
+    result = driver.run_stage(sim_params, stage=stage_cfg, debug_align=False)
+    # -----------------------
+
+    # 记录结束时间
+    end_time = time.time()
+    duration = end_time - start_time
+
+    loss_val = float(result["loss"])
+    rms_val = float(result.get("rms", 100.0))
+
+    # 打印结束信号 (用 <<< 表示结束，带上耗时)
+    print(f"  <<< [{short_name}] Done. Loss={loss_val:.2f} (Time: {duration:.2f}s)")
+
+    return loss_val, rms_val, cand_phys
 
 
 def main():
@@ -197,37 +241,44 @@ def main():
         best_stage_rms = 100.0
 
         for _ in pbar:
-            # A) ask
-            # 让 agent 自己决定是否用 warm start。我们这里每轮都传中心也没问题（你想强控制就这样）
+            # A) Ask: 获取一批候选点 (Norm 空间)
+            # 例如: shape=(8, dim)
             candidates_norm = agent.ask(x_center=center_norm)
 
-            # B) eval batch
-            batch_obj = []  # maximize obj = -loss
+            # 准备数据包，供多线程使用
+            tasks = []
             for i in range(candidates_norm.shape[0]):
+                # 反归一化为物理值
                 cand_phys = denormalize_params(candidates_norm[i], active_names)
+                # 打包参数
+                tasks.append((cand_phys, current_best_params, driver, stage_cfg))
 
-                sim_params_dict = current_best_params.copy()
-                sim_params_dict.update(cand_phys)
+            # B) Eval Batch: 并行执行！
+            batch_obj = []
 
-                # ✅ 关键：run_stage 直接吃“物理 dict”
-                result = driver.run_stage(sim_params_dict, stage=stage_cfg, debug_align=False)
+            # 使用线程池并发运行
+            # max_workers=8 表示同时起 8 个 HSPICE
+            with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+                results = list(executor.map(evaluate_one_candidate, tasks))
 
-                loss_val = float(result["loss"])
-                rms_val = float(result.get("rms", 100.0))
-                obj = -loss_val
+            # C) 处理结果
+            for loss_val, rms_val, cand_phys in results:
+                obj = -loss_val  # maximize obj
                 batch_obj.append(obj)
 
+                # 更新当前最优 (如果有更好的)
                 if loss_val < best_stage_loss:
                     best_stage_loss = loss_val
                     best_stage_rms = rms_val
                     current_best_params.update(cand_phys)
 
+                    # 实时刷新进度条后缀
                     pbar.set_postfix({
                         "Loss": f"{loss_val:.4f}",
                         "RMS": f"{rms_val:.2f}%"
                     })
 
-            # C) tell
+            # D) Tell: 把这一批结果告诉 Agent
             batch_Y = torch.tensor(batch_obj, dtype=DTYPE, device=DEVICE).view(-1, 1)
             agent.tell(candidates_norm, batch_Y)
 

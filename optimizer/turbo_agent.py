@@ -193,9 +193,9 @@ class HeterogeneousTurboAgent:
             acq_function=acq,
             bounds=torch.stack([tr_lb, tr_ub]),
             q=tr.batch_size,
-            num_restarts=6,
-            raw_samples=128,
-            options={"maxiter": 60},
+            num_restarts=10, #建议2
+            raw_samples=512,#建议调到32.因为gpu和cpu不同
+            options={"maxiter": 100}, #建议跳到20
         )
         return cand
 

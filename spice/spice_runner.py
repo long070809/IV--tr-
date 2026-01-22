@@ -417,6 +417,8 @@ def run_simulation(params_dict, sim_config, mode=None, iv_task='all'):
                 startupinfo = subprocess.STARTUPINFO()
                 startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
 
+            hspice_env = os.environ.copy()
+            hspice_env["OMP_NUM_THREADS"] = "1"
             cmd = [HSPICE_CMD, '-i', str(sp_file), '-o', str(lis_file)]
 
             subprocess.run(
@@ -424,7 +426,8 @@ def run_simulation(params_dict, sim_config, mode=None, iv_task='all'):
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=30,
-                startupinfo=startupinfo
+                startupinfo=startupinfo,
+                env=hspice_env
             )
 
             if lis_file.exists() and lis_file.stat().st_size > 0:
