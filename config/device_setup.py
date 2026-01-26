@@ -50,14 +50,14 @@ PARAM_MODULES = {
         
         # --- Saturation & Output [cite: 778-780] ---
         'vsat':    (5.5e4, 7.5e4),     # Nom: 6.578e4 (这是关键!)
-        'a0':      (0.9, 1.3),         # Nom: 1.126
+        'a0':      (0.8, 1.3),         # Nom: 1.126
         'ags':     (0.12, 0.22),       # Nom: 0.171
         #'b0':      (1.8e-7, 3.2e-7),   # Nom: 2.49e-7
         'keta':    (-0.015, -0.008),   # Nom: -0.0118
         
         # --- Subthreshold [cite: 780-781] ---
         'voff':    (-0.2, -0.05),     # Nom: -0.137
-        'nfactor': (0.1, 1.5),         # Nom: 0.889
+        'nfactor': (0.01, 1.0),         # Nom: 0.889
         #'minv':    (-0.5, -0.3),       # Nom: -0.419
         #'eta0':    (0.06, 0.10),       # Nom: 0.08
         
@@ -222,7 +222,7 @@ EXTRACTION_STAGES_IV_LONG = [
         "active_params": ["vth0", "nfactor", "voff", "k1", "k2"],
         "target_curves": ["idvg_low"],
         "loss_mode": "log",       # 重点！
-        "max_iters": 50,
+        "max_iters": 160,
         "trust_region_scale": 0.1
     },
     # Step 2: 线性区 (修路)
@@ -233,7 +233,7 @@ EXTRACTION_STAGES_IV_LONG = [
         # 注意: 此时 Stage 1 的参数会被自动锁定(Fixed)
         "target_curves": ["idvg_low"],
         "loss_mode": "linear",
-        "max_iters": 80,
+        "max_iters": 160,
         "trust_region_scale": 0.1
     },
     # Step 3: 饱和区 (修水管)
@@ -243,7 +243,7 @@ EXTRACTION_STAGES_IV_LONG = [
         "active_params": ["vsat", "a0", "ags", "keta"],
         "target_curves": ["idvd", "idvg_high"],
         "loss_mode": "linear",
-        "max_iters": 100,
+        "max_iters": 160,
         "trust_region_scale": 0.1
     },
     # Step 4: 全局微调 (软系留)
@@ -253,7 +253,7 @@ EXTRACTION_STAGES_IV_LONG = [
         "active_params": list(PARAM_MODULES['long'].keys()), # 激活所有长沟道参数
         "target_curves": ["all"],         # 同时看 IdVg 和 IdVd
         "loss_mode": "weighted",          # 综合 Log 和 Linear 误差
-        "max_iters": 50,
+        "max_iters": 80,
         "trust_region_scale": 0.05        # ⚠️ 极小半径，防止跑飞
     }
 ]

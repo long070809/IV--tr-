@@ -130,12 +130,10 @@ class SpiceDriver:
         sim.columns = [c.strip().upper() for c in sim.columns]
         meas.columns = [c.strip().upper() for c in meas.columns]
 
-        # 必备列
+        # 必备列补全
         for c in ["VGS", "VDS", "VBS", "ID"]:
-            if c not in sim.columns:
-                sim[c] = 0.0
-            if c not in meas.columns:
-                meas[c] = 0.0
+            if c not in sim.columns: sim[c] = 0.0
+            if c not in meas.columns: meas[c] = 0.0
 
         # round 以提升 merge 成功率
         for k in ["VGS", "VDS", "VBS"]:
@@ -152,11 +150,14 @@ class SpiceDriver:
         if merged.empty:
             return 1e6, 100.0, 0.0, merged
 
-        y_meas = merged["ID_MEAS"].astype(float).values
-        y_sim = merged["ID_SIM"].astype(float).values
+        # 取绝对值，防止 log 报错
+        y_meas = np.abs(merged["ID_MEAS"].astype(float).values)
+        y_sim = np.abs(merged["ID_SIM"].astype(float).values)
 
-        # RMS（KPI）
-        mask = np.abs(y_meas) > 1e-10
+        # ---------------------------------------------------------------------
+        # RMS (KPI 指标，仅用于人眼观察，不参与优化) - 保持不变
+        # ---------------------------------------------------------------------
+        mask = y_meas > 1e-15
         if np.sum(mask) > 3:
             rel = (y_sim[mask] - y_meas[mask]) / y_meas[mask]
             rms = float(np.sqrt(np.mean(rel ** 2)) * 100.0)
@@ -164,33 +165,52 @@ class SpiceDriver:
         else:
             rms = 100.0
 
-        # loss（优化目标，后续你会重写，这里先给一个稳定版本）
-        eps = 1e-18
-        It = 1e-6
+        # ---------------------------------------------------------------------
+        # 🚀 [核心修改] Loss 计算：物理自适应软梯度 (Physics-Adaptive Soft-Gradient)
+        # ---------------------------------------------------------------------
+        eps = 1e-30
+        # 定义物理分界电流 (根据论文思路，亚阈值与强反型的平滑过渡点)
+        I_trans = 5e-7
+
+        # [组件 A] Log 域误差 (关注数量级，Vth, 亚阈值斜率)
+        log_sim = np.log10(y_sim + eps)
+        log_meas = np.log10(y_meas + eps)
+        diff_log = log_sim - log_meas
+        loss_log_sq = diff_log ** 2
+
+        # [组件 B] Linear 域软梯度误差 (关注驱动能力，Mobility, Vsat)
+        # ⚡ 修改点 1: 放弃 np.clip，改用 log1p(abs(rel))
+        # 解决了"误差过大时梯度消失"的问题
+        denom = np.maximum(y_meas, 1e-9)
+        rel_err = (y_sim - y_meas) / denom
+        loss_lin_sq = (np.log1p(np.abs(rel_err))) ** 2
 
         if loss_mode == "log":
-            a = np.log10(np.abs(y_sim) + eps)
-            b = np.log10(np.abs(y_meas) + eps)
-            loss = float(np.sqrt(np.mean((a - b) ** 2)) * 40.0)
+            # 纯 Log 模式 (Stage 1 推荐)
+            loss = float(np.sqrt(np.mean(loss_log_sq)) * 40.0)
+
         elif loss_mode == "linear":
-            denom = np.maximum(np.abs(y_meas), It)
-            rel = np.abs(y_sim - y_meas) / denom
-            rel = np.clip(rel, 0.0, 5.0)
-            loss = float(np.sqrt(np.mean(rel ** 2)) * 40.0)
+            # 线性模式也升级为软梯度，防止高误差时 Loss 饱和
+            loss = float(np.sqrt(np.mean(loss_lin_sq)) * 40.0)
+
         else:
-            # weighted / hybrid：亚阈值更看 log，高电流更看相对误差
-            val_meas = np.abs(y_meas) + eps
-            val_sim = np.abs(y_sim) + eps
+            # weighted / hybrid (默认推荐)
+            # ⚡ 修改点 2: 引入 Sigmoid 平滑过渡权重
+            # 参考 TCAD 论文的平滑预处理思想，避免硬切分带来的不可导问题
 
-            log_diff = np.log10(val_sim) - np.log10(val_meas)
-            rel = np.abs(val_sim - val_meas) / np.maximum(val_meas, It)
-            rel = np.clip(rel, 0.0, 5.0)
+            # 计算权重 w:
+            # I_meas << I_trans 时 w -> 1.0 (全看 Log)
+            # I_meas >> I_trans 时 w -> 0.0 (全看 Linear)
+            log_I_meas = np.log10(y_meas + eps)
+            log_It = np.log10(I_trans)
 
-            tau = 0.25
-            w = 1.0 / (1.0 + np.exp(-(np.log10(val_meas) - np.log10(It)) / tau))
-            per_point = (1.0 - w) * (log_diff ** 2) + w * (rel ** 2)
+            # k=4.0 控制过渡陡峭度，确保全域可导
+            w = 1.0 / (1.0 + np.exp((log_I_meas - log_It) * 4.0))
 
-            loss = float(np.sqrt(np.mean(per_point)) * 40.0)
+            # 逐点物理区域加权融合
+            weighted_sq_err = w * loss_log_sq + (1.0 - w) * loss_lin_sq
+
+            loss = float(np.sqrt(np.mean(weighted_sq_err)) * 50.0)
 
         return loss, rms, align_ratio, merged
 
