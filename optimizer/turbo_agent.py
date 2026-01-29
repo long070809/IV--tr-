@@ -79,38 +79,63 @@ class HeterogeneousTurboAgent:
             do_refit = (self.train_iter % self.refit_frequency == 0) or (self.model is None)
             self._fit_gp_model(do_refit=do_refit)
 
-    def ask(self, x_center=None):
-        # 1) Warmup 阶段
-        if self.train_X.shape[0] < self.warmup_n:
-            return self._warm_start(x_center)
+        # optimizer/turbo_agent.py
 
-        # 2) Fit GP
+        # optimizer/turbo_agent.py
+
+    def ask(self, x_center=None):
+        """
+        生成候选点。
+        修改逻辑：
+        1. Warmup 阶段：忽略 x_center，直接在全范围 [0,1] 内进行 Sobol 撒点。
+        2. 正式阶段：使用 Trust Region (TR) 策略。
+        """
+        # 1) Warmup 阶段：数据太少，还没建立起 GP 模型
+        # 我们希望在这个阶段进行"睁眼看世界"的全局搜索
+        if self.train_X.shape[0] < self.warmup_n:
+            # 🚀 修改点：直接调用全局撒点，不传 center
+            return self._warm_start()
+
+        # 2) Fit GP 模型 (如果有数据了)
         if self.model is None:
             self._fit_gp_model(do_refit=True)
 
-        # 3) 确定 Center (搜索中心)
-        # 🚀 [逻辑修正] 如果 restart_triggered 为 True，说明我们刚刚惩罚了最优值
-        # argmax 会自动指向"第二好"的点，从而实现了"换中心"
+        # 3) 确定 Trust Region 中心 (正式阶段)
+        # 如果外部没传中心，就用当前最好的点做中心
+        if x_center is None:
+            valid_Y = self.train_Y.clone()
+            valid_Y[torch.isnan(valid_Y)] = -float("inf")
 
-        # 过滤无效值确保 argmax 安全
-        valid_Y = self.train_Y.clone()
-        # 将 NaN 或 Inf 设为极小，防止报错
-        valid_Y[torch.isnan(valid_Y)] = -float("inf")
+            if valid_Y.shape[0] > 0:
+                best_idx = int(torch.argmax(valid_Y).item())
+                x_center = self.train_X[best_idx].detach()
+            else:
+                # 兜底：如果啥都没有，就用几何中心
+                x_center = torch.ones(self.dim, dtype=DTYPE, device=DEVICE) * 0.5
 
-        best_idx = int(torch.argmax(valid_Y).item())
-        global_center = self.train_X[best_idx].detach()
-
-        # 4) 生成候选点
+        # 4) 生成候选点 (在 TR 内部搜索)
         tr = self.trust_regions[0]
 
-        # 如果刚刚重启过，可以在这里强制加入一点随机扰动，防止 GP 依然固执
+        # 处理 Restart 标记
         if tr.restart_triggered:
-            print(f"    🔄 [TuRBO] Restart active: Center moved to new best (Y={valid_Y[best_idx].item():.4f})")
-            tr.restart_triggered = False  # 复位标记
+            tr.restart_triggered = False
 
-        cand = self._propose_for_tr(tr, global_center)
+        cand = self._propose_for_tr(tr, x_center)
         cand = self._deduplicate(cand)
         return cand
+
+    def _warm_start(self, x_center=None):
+        """
+        🚀 修改点：全局热身
+        不接受 x_center，直接在 [0, 1] 整个参数空间内用 Sobol 序列均匀撒点。
+        """
+        # 使用时间戳做种子，保证每次撒点不一样
+        seed = int(time.time())
+        sobol = SobolEngine(dimension=self.dim, scramble=True, seed=seed)
+
+        # 生成 [0, 1] 之间的均匀分布点
+        raw_samples = sobol.draw(self.batch_size).to(dtype=DTYPE, device=DEVICE)
+        return raw_samples
 
     # =========================================================
     # 核心修改：Restart 逻辑

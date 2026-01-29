@@ -10,7 +10,9 @@ import math
 import re
 import concurrent.futures
 import multiprocessing
-
+from config.turbo_settings import DTYPE
+torch.set_default_dtype(DTYPE)
+#torch.set_default_dtype(torch.float64) # 建议加上这句
 # ✅ 1. 导入 PyTorch 后立即设置线程数 (防止 CPU 争抢)
 try:
     torch.set_num_threads(multiprocessing.cpu_count())
@@ -121,15 +123,12 @@ def evaluate_one_candidate(args):
     sim_params = base_params.copy()
     sim_params.update(cand_phys)
 
-    # 2. Debug 打印 (只在特定条件下触发，防止刷屏)
-    # 检查长沟道参数是否被正确继承
+    # 2. Debug 打印
     if "Stage_1_Short" in stage_cfg["name"] and threading.current_thread().name.endswith("_0"):
-        # 检查一个应该被锁定的长沟道参数 (vth0)
         vth_val = sim_params.get('vth0', 'Not Found')
         # print(f"    [DEBUG] Checking inheritance: vth0 = {vth_val}")
 
     # 3. 核心调用
-    # ⚠️ 注意：这里务必确保 Driver 只写入 sim_params 里的参数，不要自己去读 device_setup 里的默认值！
     start_time = time.time()
     result = driver.run_stage(sim_params, stage=stage_cfg, debug_align=False)  # 正常跑可以关掉 debug_align
     duration = time.time() - start_time
@@ -159,23 +158,17 @@ def main():
     # 2) 初始化全局参数池
     model_base = load_params_from_model_card(MODEL_CARD_PATH, PARAM_NAMES)
 
-    # current_best_params 永远存储"截止目前最准的参数集"
+    # 🚀 [修改1] 初始化: 既然BaseModel全都有，直接读入即可，不需要补0逻辑
     current_best_params = {}
-
-    # 🚀 [核心修复 1] 初始化逻辑升级
-    # 目标：从 .l 文件里有的就用 .l 的；没有的默认为 0 (安全值)，而不是中点 (危险值)！
     for name in PARAM_NAMES:
         if model_base.get(name) is not None:
             current_best_params[name] = model_base[name]
-        else:
-            # ⚠️ 之前这里是设为 (low+high)/2，这会导致 lpe0 等参数在没被激活时就变成非零值，干扰仿真。
-            # 现在改为 0.0 (或者物理上的无影响值)
-            current_best_params[name] = 0.0
+        # 如果BaseModel里没有，就让它空着，或者你可以选择给一个默认值
+        # 这里我保持它不做额外操作，正如你要求的
 
-    # ⬇️ [修改 2] 定义要执行的任务流水线顺序
-    # 如果你已经有了长沟道模型，这里可以直接跑 ['iv_short']
-    #extraction_sequence = ['iv_short']
+    # ⬇️ 流水线顺序
     extraction_sequence = ['iv_long', 'iv_short']
+    # extraction_sequence = ['iv_short']
 
     for pipeline_key in extraction_sequence:
         print(f"\n{'=' * 60}")
@@ -193,50 +186,28 @@ def main():
         for stage_idx, stage_cfg in enumerate(stages):
             stage_name = stage_cfg["name"]
             active_names = stage_cfg["active_params"]
-            target_curves = stage_cfg["target_curves"]
             max_iters = int(stage_cfg["max_iters"])
 
             print(f"\n>>> 🔄 Stage [{stage_idx + 1}/{len(stages)}]: {stage_name}")
             print(f"    - Active ({len(active_names)}): {active_names}")
 
-            # -----------------------------------------------------
-            # 参数复位与中心点计算
-            # -----------------------------------------------------
-            stage_center_params = current_best_params.copy()
+            # =================================================================
+            # 🚀 [修改2] 准备每一步的"热启动"向量 (Warm Start Vector)
+            # 逻辑：从 current_best_params 中提取当前 Stage 需要的 active 参数。
+            # 这些值包含了之前 Step 优化好的最新参数 + Base Model 的初始值。
+            # =================================================================
+            stage_initial_params = {}
+            for name in active_names:
+                if name in current_best_params:
+                    stage_initial_params[name] = current_best_params[name]
+                else:
+                    # 极少情况：如果active_params里有，但BaseModel没定义的，给 Bounds 中点或0
+                    # 但按你描述，BaseModel是全的，所以这里应该都有值
+                    stage_initial_params[name] = 0.0
 
-            # 判断是否是微调阶段
-            is_polish_stage = "Polish" in stage_name or "Global" in stage_name
-
-            if is_polish_stage:
-                print(f"    ℹ️ [Init] Global Polish: Keeping previous best values.")
-            else:
-                # 普通阶段：重置 Active 参数到中点
-                print(f"    🔄 [Init] Resetting active params to MIDPOINT...")
-                correction_prefixes = ["dvt", "lpe", "eta", "cdsc", "lint", "wint", "k1w", "k1l", "rdsw", "prwg"]
-
-                # 🚀🚀🚀 [核心修复 2] 加上了之前漏掉的循环！
-                # 必须遍历 active_names，否则会用到残留的 name 变量 (比如 pu0)
-                for name in active_names:
-
-                    # 安全检查
-                    if name not in PARAM_BOUNDS:
-                        continue
-
-                    low, high = PARAM_BOUNDS[name]
-
-                    # 智能初始化：修正项从 0 开始，主物理量从中点开始
-                    if any(name.startswith(pre) for pre in correction_prefixes):
-                        # 从下界 + 0.05% 处开始 (接近 0)
-                        start_val = low + (high - low) * 0.0005
-                        print(f"       -> {name}: Soft Start (Near Zero) = {start_val:.4g}")
-                    else:
-                        # 普通参数维持中点
-                        start_val = low + (high - low) / 3.0
-                        print(f"       -> {name}: Midpoint Start = {start_val:.4g}")
-
-                    stage_center_params[name] = start_val
-
-            center_norm = normalize_params(stage_center_params, active_names)
+                    # 将这个"当前最好的组合"归一化，变成 [0, 1] 之间的向量，用于注入
+            warm_start_norm = normalize_params(stage_initial_params, active_names)
+            # print(f"    🔥 [Init] Warm Start Vector Prepared: {stage_initial_params}")
 
             # -----------------------------------------------------
             # 初始化 Agent
@@ -252,8 +223,13 @@ def main():
                 batch_size=BATCH_SIZE
             )
 
-            # 预算
-            sims_per_loop = getattr(agent, "total_batch", 4 * BATCH_SIZE)
+            # 🚀 [修改3] 设置 Warmup 轮数
+            # 5轮 * 8核 = 40个样本。在前40个样本期间，Agent会忽略中心，全范围撒点
+            N_WARMUP_ROUNDS = 5
+            agent.warmup_n = BATCH_SIZE * N_WARMUP_ROUNDS
+            print(f"    🎲 [Config] Global Warmup (Sobol) for {N_WARMUP_ROUNDS} rounds.")
+
+            sims_per_loop = BATCH_SIZE
             n_loops = max(1, math.ceil(max_iters / sims_per_loop))
             pbar = tqdm(range(n_loops), desc=f"Optimizing {stage_name}")
 
@@ -263,9 +239,19 @@ def main():
             # -----------------------------------------------------
             # 优化主循环
             # -----------------------------------------------------
-            for _ in pbar:
-                # A) Ask
-                candidates_norm = agent.ask(x_center=center_norm)
+            for loop_idx in pbar:
+
+                # A) Ask: 向 Agent 要一批点
+                # 🚀 [修改4] x_center=None
+                # 因为前5轮是 Warmup，Agent会自动忽略None进行全局Sobol撒点
+                candidates_norm = agent.ask(x_center=None)
+
+                # 🚀 [修改5] 强行注入热启动点 (仅在第 0 轮)
+                if loop_idx == 0:
+                    # 将 Sobol 生成的第 1 个点，替换为我们准备好的热启动点
+                    # 这样 Sobol 探索全范围 + 1个已知好点，共同竞争
+                    candidates_norm[0] = warm_start_norm.view(-1)
+                    print(f"       -> 💉 Injected Warm Start point into Batch 0")
 
                 tasks = []
                 for i in range(candidates_norm.shape[0]):
@@ -273,7 +259,7 @@ def main():
                     # B) 组合参数
                     tasks.append((cand_phys, current_best_params, driver, stage_cfg))
 
-                # C) 并行仿真
+                # C) 并行仿真 (这一段完全保留了你的逻辑)
                 batch_obj = []
                 with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
                     results = list(executor.map(evaluate_one_candidate, tasks))

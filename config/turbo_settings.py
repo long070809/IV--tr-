@@ -4,7 +4,7 @@ from .device_setup import PARAM_NAMES
 import torch
 import sys
 from pathlib import Path
-
+DTYPE = torch.float64
 
 #模型和hspice路径
 
@@ -33,7 +33,7 @@ USE_ASPA_WARMUP = True
 USE_ANN_SURROGATE = False
 # ================= 2. 运行参数 =================
 N_TRUST_REGIONS = 4         # 信赖域数量 (TuRBO-m 的 m)
-BATCH_SIZE = 2               # 并行 Batch 大小
+BATCH_SIZE = 8               # 并行 Batch 大小
 N_INIT = 40                  # 初始采样点数量 (通常是维度的 2~3 倍)
 MAX_WORKERS = 8
 

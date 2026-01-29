@@ -207,7 +207,7 @@ class SpiceDriver:
         loss_corr_val = 0.0
 
         # Only calculate correlation in true subthreshold region (filter noise and strong inversion)
-        corr_mask = (y_meas > 1e-15) & (y_meas < I_trans)
+        corr_mask = (y_meas > 1e-12) & (y_meas < I_trans)
 
         if np.sum(corr_mask) > 5:
             # Must group by VDS/VBS, otherwise multiple curves mixing messes up correlation
@@ -252,6 +252,9 @@ class SpiceDriver:
             # loss_corr_val (1 - r) 通常很小 (0.0~0.1)，而 Log 误差较大。
             # 我们需要给斜率一个较大的权重，让优化器"重视"它。
             # 这里给 100.0 作为基础，你可以通过外部 shape_scale 调节强弱。
+############修改 权重改成了10
+############修改 权重改成了10
+############修改 权重改成了10
             slope_weight = 100.0 * shape_scale
 
             # 2. 计算亚阈值区域权重 w
@@ -260,12 +263,13 @@ class SpiceDriver:
             log_I_meas = np.log10(y_meas + eps)
             log_It = np.log10(I_trans)
             w = 1.0 / (1.0 + np.exp((log_I_meas - log_It) * 4.0))
-
+#####################
+            loss_log_sq_WEIGHT = 1
             # 3. 组合误差
             # loss_log_sq: 保证位置对齐 (Vth)
             # loss_corr_val: 保证形状平行 (nfactor)
             # 即使 loss_corr_val 是标量，加在这里相当于给每个点都增加了一个"形状惩罚"
-            combined_err = w * (loss_log_sq + slope_weight * loss_corr_val)
+            combined_err = w * (loss_log_sq *  loss_log_sq_WEIGHT + slope_weight * loss_corr_val)
 
             # 4. 计算最终 Loss
             loss = float(np.sqrt(np.mean(combined_err)) * 50.0)

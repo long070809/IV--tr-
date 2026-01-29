@@ -13,7 +13,7 @@
 
 
 PARAM_MODULES = {
-    
+
 
     # =====================================================
     # Module 2: Long Channel Base (基准参数 P0)
@@ -21,31 +21,31 @@ PARAM_MODULES = {
     # =====================================================
     'long': {
         # --- Threshold Voltage [cite: 773-774] ---
-        'vth0':    (0.01, 0.95),       # Nom: 0.752
+        'vth0':    (0.5, 0.8),       # Nom: 0.752
         'k1':      (0.4, 1.1),         # Nom: 0.895
         'k2':      (0.005, 0.015),     # Nom: 0.010
         #'k3':      (1.5, 2.5),         # Nom: 1.987
         #'k3b':     (1.3, 2.0),         # Nom: 1.682 [cite: 774]
 
         # --- Mobility [cite: 776-777] ---
-        'u0':      (0.006, 0.075),     # Nom: 0.046
+        'u0':      (0.001, 0.075),     # Nom: 0.046
         'ua':      (-7.0e-10, -4.0e-10), # Nom: -5.72e-10
-        'ub':      (2.0e-18, 5.0e-18), # Nom: 3.76e-18
-        'uc':      (6.0e-11, 1.1e-10), # Nom: 8.80e-11
-        
+        'ub':      (1.0e-18, 5.0e-17), # Nom: 3.76e-18
+        'uc':      (6.0e-11, 1.1e-9), # Nom: 8.80e-11
+
         # --- Saturation & Output [cite: 778-780] ---
         #'vsat':    (5.5e4, 7.5e4),     # Nom: 6.578e4 (这是关键!)
-        'a0':      (0.8, 1.3),         # Nom: 1.126
+        'a0':      (0.4, 1.3),         # Nom: 1.126
         'ags':     (0.12, 0.22),       # Nom: 0.171
         #'b0':      (1.8e-7, 3.2e-7),   # Nom: 2.49e-7
         'keta':    (-0.015, -0.008),   # Nom: -0.0118
-        
+
         # --- Subthreshold [cite: 780-781] ---
         'voff':    (-0.2, -0.05),     # Nom: -0.137
         'nfactor': (0.01, 1.0),         # Nom: 0.889
         #'minv':    (-0.5, -0.3),       # Nom: -0.419
         #'eta0':    (0.06, 0.10),       # Nom: 0.08
-        
+
         # --- Series Res & Parasitics [cite: 785] ---
         #'rdsw':    (1300.0, 2000.0),   # Nom: 1646.0 (注意你之前的800太低了)
         #'prwg':    (0.4, 0.8),         # Nom: 0.6
@@ -72,23 +72,23 @@ PARAM_MODULES = {
         #'lu0':   (5.0e-9, 1.2e-8),
         'lua':   (1e-11,9e-11),
         'lub':   (1e-19,8e-19),
-        'luc':  (1e-11,5e-11),
+        'luc':  (1e-11,5e-10),
 
         'dsub':     (0.1,0.8),
         'eta0':     (0.05,0.1),
         'etab' :    (-0.15,-0.05),
 
 
-        
+
         # Vsat 随 L 衰减 [cite: 778] "lvsat = 3.57681E-3"
         'vsat':    (5.5e4, 3e5),     # Nom: 6.578e4 (这是关键!)
         #'lvsat':   (1e-3, 10e-3),
         'lags':    (1.0e-7, 8.0e-7),
-        'la0':     (-5.0e-7, -2.0e-6), # Nom: -3.59e-7 [cite: 779]
-        'pclm':    (0.01, 0.20),       # Nom: 0.160
+        'la0':     (-2.0e-6,-5.0e-7) ,# Nom: 0.160
         'drout':   (0.02, 0.08),         # Nom: 0.56
         'rdsw': (0, 2000.0),  # Nom: 1646.0 (注意你之前的800
         #'pdiblc1': (0.2, 0.4),         # Nom: 0.28
+        'pclm': (0.001,0.5),  # Nom: 1646.0 (注意你之前的800
     },
 }
 
@@ -143,19 +143,19 @@ EXTRACTION_STAGES_CV = [
 EXTRACTION_STAGES_IV_LONG = [
     # Step 1: 亚阈值 (修门)
     {
-        "name": "Stage_1_threshold",
+        "name": "Stage_1_subthreshold",
         "description": "提取阈值电压 Vth0 和 亚阈值斜率",
         # 显式指定参数，确保物理意义解耦
-        "active_params": ["vth0", "k1", "k2","nfactor", "voff"],
+        "active_params": ["vth0", "k1","nfactor", ],
         "target_curves": ["idvg_low"],
         "loss_mode": "log",       # 重点！
-        "max_iters": 320,
+        "max_iters": 240,
         "trust_region_scale": 0.1,
         "shape_weight_scale": 1.0  # 默认权重
     },
 
 
-    # Step 3: 线性区 (修路)
+    # Step 2: 线性区 (修路)
     {
         "name": "Stage_2_Linear",
         "description": "提取迁移率 U0 和 UA/UB",
@@ -163,17 +163,17 @@ EXTRACTION_STAGES_IV_LONG = [
         # 注意: 此时 Stage 1 的参数会被自动锁定(Fixed)
         "target_curves": ["idvg_low"],
         "loss_mode": "linear",
-        "max_iters": 320,
+        "max_iters": 240,
         "trust_region_scale": 0.1
     },
-    # Step 4: 饱和区 (修水管)
+    # Step 3: 饱和区 (修水管)
     {
         "name": "Stage_3_Saturation",
         "description": "提取饱和速度 Vsat 和 输出电导",
         "active_params": [ "a0", "ags", "keta"],
         "target_curves": ["idvd", "idvg_high"],
         "loss_mode": "linear",
-        "max_iters": 320,
+        "max_iters": 240,
         "trust_region_scale": 0.1
     },
 
@@ -209,7 +209,7 @@ EXTRACTION_STAGES_IV_SHORT = [
         # lu0: 迁移率随 L 的修正
         "active_params": [
              # 在这里填入控制线性电流的参数
-              "lua", "lub", "luc","lint"#"prwb",
+             "rdsw", "lua", "lub", "luc","lint"#"prwb",
         ],
         "target_curves": ["idvg_low"], # 线性区大电流
         "target_geometry": "short",
@@ -245,7 +245,7 @@ EXTRACTION_STAGES_IV_SHORT = [
         # pclm: 沟道长度调制系数 (影响 IdVd 斜率)
         # pdiblc1: DIBL 对输出电导的影响
         "active_params": [
-             "vsat", "la0", "lags", "drout","pclm","rdsw" #"lvsat",
+             "vsat", "la0", "lags", "drout","pclm", #"lvsat",
         ],
         "target_curves": ["idvd", "idvg_high"], # 饱和区曲线
         "target_geometry": "short",
