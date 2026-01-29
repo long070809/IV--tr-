@@ -4,18 +4,37 @@ import pandas as pd
 from pathlib import Path
 
 from config.device_setup import GEOMETRIES, PARAM_NAMES, PARAM_BOUNDS_DICT
+# Note: Ensure run_simulation in spice_runner.py accepts the raw params dict string or dict
 from spice.spice_runner import run_simulation
 
 
 class SpiceDriver:
     def __init__(self, data_manager):
         self.dm = data_manager
-        # debug 对齐输出目录
+        # debug alignment output directory
         self.align_dir = Path("./debug_align")
         self.align_dir.mkdir(parents=True, exist_ok=True)
 
     # -------------------------
-    # 基础：参数钳位
+    # Helper: Convert dict to SPICE string (CRITICAL FIX)
+    # -------------------------
+    def _dict_to_spice_str(self, params):
+        """
+        Converts the parameter dictionary to a SPICE model string.
+        CRITICAL: Only writes what is in 'params'. Does NOT look up defaults.
+        """
+        s = ""
+        # Sort keys for consistent netlist generation (helps with caching/debugging)
+        sorted_keys = sorted(params.keys())
+        for k in sorted_keys:
+            v = params[k]
+            if v is not None:
+                # Ensure values are formatted correctly for SPICE
+                s += f"{k.upper()}={v:.6g} "
+        return s
+
+    # -------------------------
+    # Basics: Parameter Clamping
     # -------------------------
     def _clamp_params_dict(self, params_dict):
         out = dict(params_dict)
@@ -38,7 +57,7 @@ class SpiceDriver:
             max_show_missing=5,
     ):
         """
-        返回 merged_df + stats，并在 verbose=True 时打印对齐日志
+        Returns merged_df + stats, and prints alignment logs if verbose=True
         """
         stats = {
             "tag": tag,
@@ -56,28 +75,28 @@ class SpiceDriver:
                     f"    ❌ [Align] {tag} empty df: meas_empty={meas_df is None or meas_df.empty}, sim_empty={sim_df is None or sim_df.empty}")
             return pd.DataFrame(), stats
 
-        # 1) 拷贝 & 只保留必要列
+        # 1) Copy & keep only necessary columns
         need_meas = list(bias_cols) + [y_meas]
         need_sim = list(bias_cols) + [y_sim]
         m = meas_df[need_meas].copy()
         s = sim_df[need_sim].copy()
 
-        # 2) rounding：避免 0.0500000007 这种导致 merge 掉点
+        # 2) rounding: avoid missing points like 0.0500000007 during merge
         for c in bias_cols:
             m[c] = m[c].astype(float).round(round_nd)
             s[c] = s[c].astype(float).round(round_nd)
 
-        # 3) 统计重复点（同一 bias 出现多次）
+        # 3) Count duplicates (same bias appearing multiple times)
         m_dup = m.duplicated(subset=bias_cols).sum()
         s_dup = s.duplicated(subset=bias_cols).sum()
         stats["dup_meas"] = int(m_dup)
         stats["dup_sim"] = int(s_dup)
 
-        # 4) 去重（保留第一条），否则 merge 会膨胀
+        # 4) Deduplicate (keep first), otherwise merge will explode
         m = m.drop_duplicates(subset=bias_cols, keep="first")
         s = s.drop_duplicates(subset=bias_cols, keep="first")
 
-        # 5) merge 对齐
+        # 5) Merge alignment
         merged = pd.merge(
             m.rename(columns={y_meas: f"{y_meas}_meas"}),
             s.rename(columns={y_sim: f"{y_sim}_sim"}),
@@ -90,7 +109,7 @@ class SpiceDriver:
         stats["merged_n"] = int(len(merged))
         stats["hit_ratio"] = float(len(merged) / max(len(m), 1))
 
-        # 6) 找缺失点示例（非常有用）
+        # 6) Find missing point examples (very useful)
         if len(merged) < len(m) or len(merged) < len(s):
             meas_keys = set(map(tuple, m[list(bias_cols)].values.tolist()))
             sim_keys = set(map(tuple, s[list(bias_cols)].values.tolist()))
@@ -114,11 +133,12 @@ class SpiceDriver:
         return merged, stats
 
     # -------------------------
-    # 核心：对齐 + loss（IV）
+    # Core: Align + Loss (IV)
     # -------------------------
-    def _align_and_score_iv(self, sim_df, meas_df, loss_mode="weighted", round_ndigits=3):
+    def _align_and_score_iv(self, sim_df, meas_df, loss_mode="weighted", round_ndigits=3, W=1e-6, L=1e-6,
+                            shape_scale=1.0):
         """
-        返回: loss, rms(%), align_ratio, merged_df
+        [Modified] Added loss_mode == "log_slope"
         """
         if sim_df is None or sim_df.empty or meas_df is None or meas_df.empty:
             return 1e6, 100.0, 0.0, pd.DataFrame()
@@ -126,16 +146,16 @@ class SpiceDriver:
         sim = sim_df.copy()
         meas = meas_df.copy()
 
-        # 统一列名
+        # Standardize column names
         sim.columns = [c.strip().upper() for c in sim.columns]
         meas.columns = [c.strip().upper() for c in meas.columns]
 
-        # 必备列补全
+        # Ensure necessary columns exist
         for c in ["VGS", "VDS", "VBS", "ID"]:
             if c not in sim.columns: sim[c] = 0.0
             if c not in meas.columns: meas[c] = 0.0
 
-        # round 以提升 merge 成功率
+        # Round to improve merge success rate
         for k in ["VGS", "VDS", "VBS"]:
             sim[k] = sim[k].astype(float).round(round_ndigits)
             meas[k] = meas[k].astype(float).round(round_ndigits)
@@ -144,18 +164,17 @@ class SpiceDriver:
         meas = meas.rename(columns={"ID": "ID_MEAS"})
 
         merged = pd.merge(meas, sim, on=["VGS", "VDS", "VBS"], how="inner")
-
         align_ratio = float(len(merged) / max(len(meas), 1))
 
         if merged.empty:
             return 1e6, 100.0, 0.0, merged
 
-        # 取绝对值，防止 log 报错
+        # Take absolute values
         y_meas = np.abs(merged["ID_MEAS"].astype(float).values)
         y_sim = np.abs(merged["ID_SIM"].astype(float).values)
 
         # ---------------------------------------------------------------------
-        # RMS (KPI 指标，仅用于人眼观察，不参与优化) - 保持不变
+        # RMS (Unchanged)
         # ---------------------------------------------------------------------
         mask = y_meas > 1e-15
         if np.sum(mask) > 3:
@@ -166,48 +185,128 @@ class SpiceDriver:
             rms = 100.0
 
         # ---------------------------------------------------------------------
-        # 🚀 [核心修改] Loss 计算：物理自适应软梯度 (Physics-Adaptive Soft-Gradient)
+        # Loss Calculation
         # ---------------------------------------------------------------------
         eps = 1e-30
-        # 定义物理分界电流 (根据论文思路，亚阈值与强反型的平滑过渡点)
-        I_trans = 5e-7
+        aspect_ratio = W / (L + 1e-9)
+        # Dynamic I_trans
+        I_trans = 5e-6 * aspect_ratio
 
-        # [组件 A] Log 域误差 (关注数量级，Vth, 亚阈值斜率)
+        # [Component A] Log Domain Absolute Error
         log_sim = np.log10(y_sim + eps)
         log_meas = np.log10(y_meas + eps)
-        diff_log = log_sim - log_meas
-        loss_log_sq = diff_log ** 2
+        loss_log_sq = (log_sim - log_meas) ** 2
 
-        # [组件 B] Linear 域软梯度误差 (关注驱动能力，Mobility, Vsat)
-        # ⚡ 修改点 1: 放弃 np.clip，改用 log1p(abs(rel))
-        # 解决了"误差过大时梯度消失"的问题
+        # [Component B] Linear Domain Error
         denom = np.maximum(y_meas, 1e-9)
-        rel_err = (y_sim - y_meas) / denom
-        loss_lin_sq = (np.log1p(np.abs(rel_err))) ** 2
+        loss_lin_sq = (np.log1p(np.abs((y_sim - y_meas) / denom))) ** 2
+
+        # ---------------------------------------------------------------------
+        # 🚀 [New Component] Shape Correlation Loss - For Slopes
+        # ---------------------------------------------------------------------
+        loss_corr_val = 0.0
+
+        # Only calculate correlation in true subthreshold region (filter noise and strong inversion)
+        corr_mask = (y_meas > 1e-15) & (y_meas < I_trans)
+
+        if np.sum(corr_mask) > 5:
+            # Must group by VDS/VBS, otherwise multiple curves mixing messes up correlation
+            groups = merged[corr_mask].groupby(["VDS", "VBS"])
+            corr_errors = []
+
+            for _, group in groups:
+                if len(group) < 4: continue
+
+                # Sort by VGS to ensure we are calculating curve shape
+                g = group.sort_values("VGS")
+
+                l_s = np.log10(np.abs(g["ID_SIM"].values) + eps)
+                l_m = np.log10(np.abs(g["ID_MEAS"].values) + eps)
+
+                # Calculate Pearson Correlation
+                if np.std(l_s) < 1e-9 or np.std(l_m) < 1e-9:
+                    r = 0.0
+                else:
+                    # np.corrcoef returns matrix, take [0,1] element
+                    r = np.corrcoef(l_s, l_m)[0, 1]
+
+                # Loss = 1 - r (closer to 1 is better, so smaller Loss is better)
+                # This Loss is insensitive to shift, only sensitive to slope/curvature
+                corr_errors.append(1.0 - r)
+
+            if corr_errors:
+                loss_corr_val = np.mean(corr_errors)
+
+        # ---------------------------------------------------------------------
+        # Mode Selection
+        # ---------------------------------------------------------------------
 
         if loss_mode == "log":
-            # 纯 Log 模式 (Stage 1 推荐)
-            loss = float(np.sqrt(np.mean(loss_log_sq)) * 40.0)
+            # 🚀 [修改开始] 将斜率计算融入 Log 模式
+            # -----------------------------------------------------------
+            # 目的：同时优化 Vth (决定曲线位置) 和 nfactor (决定曲线斜率)
+            # 策略：Loss = (Log绝对误差) + 权重 * (斜率相关性误差)
+            # -----------------------------------------------------------
+
+            # 1. 定义斜率误差的权重
+            # loss_corr_val (1 - r) 通常很小 (0.0~0.1)，而 Log 误差较大。
+            # 我们需要给斜率一个较大的权重，让优化器"重视"它。
+            # 这里给 100.0 作为基础，你可以通过外部 shape_scale 调节强弱。
+            slope_weight = 100.0 * shape_scale
+
+            # 2. 计算亚阈值区域权重 w
+            # 我们只关心亚阈值区 (电流小的地方)，不希望线性区的大电流干扰 Vth 的提取。
+            # w: 当 Id_meas << I_trans 时接近 1.0，进入线性区后迅速衰减为 0.0
+            log_I_meas = np.log10(y_meas + eps)
+            log_It = np.log10(I_trans)
+            w = 1.0 / (1.0 + np.exp((log_I_meas - log_It) * 4.0))
+
+            # 3. 组合误差
+            # loss_log_sq: 保证位置对齐 (Vth)
+            # loss_corr_val: 保证形状平行 (nfactor)
+            # 即使 loss_corr_val 是标量，加在这里相当于给每个点都增加了一个"形状惩罚"
+            combined_err = w * (loss_log_sq + slope_weight * loss_corr_val)
+
+            # 4. 计算最终 Loss
+            loss = float(np.sqrt(np.mean(combined_err)) * 50.0)
+            # 🚀 [修改结束]
+
+        elif loss_mode == "log_slope":
+            # 🚀 [New Mode] Subthreshold Slope Mode (Stage 2 Fine Tuning)
+            # Core idea: Absolute error (log_sq) weight is lower, Shape error (corr) weight is extremely high!
+
+            # Base shape weight (Correlation value is small, usually 0.00x, so needs large weight)
+            BASE_SHAPE_W = 500.0
+
+            # Final weight = Base * External scale (Stage 2 passed 10.0)
+            final_shape_w = BASE_SHAPE_W * shape_scale
+
+            # Combine: Log Absolute Error + Strong Shape Error
+            # Note: loss_corr_val is scalar, broadcast added to loss_log_sq
+            # This means every point's Loss carries the penalty of "entire line shape is wrong"
+
+            # Only calculate Loss in subthreshold region, ignore linear region
+            # Use w weight (when current is small w->1, current is large w->0)
+            log_I_meas = np.log10(y_meas + eps)
+            log_It = np.log10(I_trans)
+            w = 1.0 / (1.0 + np.exp((log_I_meas - log_It) * 4.0))
+
+            combined_err = w * (loss_log_sq + final_shape_w * loss_corr_val)
+
+            loss = float(np.sqrt(np.mean(combined_err)) * 50.0)
 
         elif loss_mode == "linear":
-            # 线性模式也升级为软梯度，防止高误差时 Loss 饱和
+            # Linear Region Mode
             loss = float(np.sqrt(np.mean(loss_lin_sq)) * 40.0)
 
         else:
-            # weighted / hybrid (默认推荐)
-            # ⚡ 修改点 2: 引入 Sigmoid 平滑过渡权重
-            # 参考 TCAD 论文的平滑预处理思想，避免硬切分带来的不可导问题
-
-            # 计算权重 w:
-            # I_meas << I_trans 时 w -> 1.0 (全看 Log)
-            # I_meas >> I_trans 时 w -> 0.0 (全看 Linear)
+            # weighted (default) - can also add a little shape constraint
             log_I_meas = np.log10(y_meas + eps)
             log_It = np.log10(I_trans)
-
-            # k=4.0 控制过渡陡峭度，确保全域可导
             w = 1.0 / (1.0 + np.exp((log_I_meas - log_It) * 4.0))
 
-            # 逐点物理区域加权融合
+            # In normal mode, give shape weight a small value, like 20
+            # Or just don't add it, keep as is
             weighted_sq_err = w * loss_log_sq + (1.0 - w) * loss_lin_sq
 
             loss = float(np.sqrt(np.mean(weighted_sq_err)) * 50.0)
@@ -215,30 +314,45 @@ class SpiceDriver:
         return loss, rms, align_ratio, merged
 
     # -------------------------
-    # ✅ 新增：run_stage（你 main 里要用的）
+    # ✅ Modified: run_stage
     # -------------------------
     def run_stage(self, sim_params_dict, stage, debug_align=False):
         """
-        sim_params_dict: 物理参数 dict（主程序传进来的）
-        stage: device_setup 里的 stage_cfg（含 active_params/target_curves/loss_mode）
-        debug_align: True 时输出对齐 csv（你要求 main 必须检查对齐）
+        sim_params_dict: Physical params dict (passed from main program)
+        stage: stage_cfg from device_setup (contains active_params/target_curves/loss_mode)
+        debug_align: True to output alignment csv (you requested main must check alignment)
         """
-        # 1) 参数钳位
+        # 1) Parameter Clamping
         if not isinstance(sim_params_dict, dict):
-            raise TypeError("run_stage 现在只接受 dict 形式的物理参数（key=参数名, val=物理值）")
+            raise TypeError(
+                "run_stage now only accepts dict form physical parameters (key=param_name, val=physical_value)")
+
+        # 🚀 [CRITICAL FIX]
+        # Only clamp what is passed in. Do NOT merge with global defaults here!
+        # This ensures sim_params_dict (which contains Long Channel + Active Short Channel) is preserved.
         params = self._clamp_params_dict(sim_params_dict)
 
         stage_name = stage.get("name", "Stage")
         target_curves = stage.get("target_curves", ["all"])
         loss_mode = stage.get("loss_mode", "weighted")
+        shape_weight_scale = stage.get("shape_weight_scale", 1.0)
 
-        # 2) 选择几何（默认 long；你后续做 short/narrow/small 时可以在 stage 里加 geo_keys）
-        geo_keys = stage.get("geo_keys", ["long"])
-        # 兜底：如果你 stage 没写 geo_keys，但 long 不存在，就自动用所有 IV 几何
+        # 2) Select Geometry (Default long; add geo_keys in stage for short/narrow/small later)
+        target_geo = stage.get("target_geometry", None)
+
+        if target_geo:
+            # If short is specified, only run short
+            geo_keys = [target_geo]
+        else:
+            # Compatible with old logic: look at geo_keys list, or default to long
+            geo_keys = stage.get("geo_keys", ["long"])
+
+        # Fallback check
         if not geo_keys or any(g not in GEOMETRIES for g in geo_keys):
-            geo_keys = [k for k in GEOMETRIES.keys() if "cv" not in k.lower()]
+            print(f"⚠️ Warning: Geometry {geo_keys} not found. Falling back to 'long'.")
+            geo_keys = ["long"]
 
-        # 3) 解析要跑的曲线
+        # 3) Parse curves to run
         curves = []
         if "all" in target_curves:
             curves = ["idvg_low", "idvg_high", "idvd"]
@@ -251,50 +365,52 @@ class SpiceDriver:
                     curves.append("idvg_high")
                 elif "idvd" in s:
                     curves.append("idvd")
-        curves = list(dict.fromkeys(curves))  # 去重保持顺序
+        curves = list(dict.fromkeys(curves))  # Deduplicate keep order
         if not curves:
             curves = ["idvg_low"]
 
-        # 4) 确保测量拆分存在
+        # 4) Ensure measurement splits exist
         if not hasattr(self.dm, "iv12") or not isinstance(self.dm.iv12, dict) or len(self.dm.iv12) == 0:
             if hasattr(self.dm, "build_iv_splits_12"):
                 self.dm.build_iv_splits_12(export_csv=False)
             else:
-                raise RuntimeError("DataManager 没有 iv12，也没有 build_iv_splits_12()，无法按曲线对齐。")
+                raise RuntimeError("DataManager has no iv12, and no build_iv_splits_12(), cannot align by curves.")
 
         breakdown = {}
         align_info = {}
         loss_list = []
         rms_list = []
 
-        # 5) 逐几何、逐曲线调用 HSpice（三网表）
+        # 5) Run HSpice per Geometry per Curve (Netlist Triad)
         for geo in geo_keys:
             if geo not in GEOMETRIES:
                 continue
 
             geo_cfg = dict(GEOMETRIES[geo])
-            geo_cfg["name"] = geo  # 给 runner 用来命名 debug
+            geo_cfg["name"] = geo  # For runner to name debug files
+            current_W = geo_cfg.get('W', 1e-6)
+            current_L = geo_cfg.get('L', 1e-6)
 
             for curve in curves:
                 meas_key = f"{curve}_{geo}"
                 meas_df = self.dm.iv12.get(meas_key)
 
-                # 没有这份测量曲线就跳过
+                # Skip if no measurement curve exists
                 if meas_df is None or meas_df.empty:
-                    breakdown[f"{meas_key}"] = {"loss": 1e6, "rms": 100.0, "align": 0.0, "pts": 0}
-                    loss_list.append(1e6)
-                    rms_list.append(100.0)
-                    align_info[meas_key] = 0.0
+                    # Penalty for missing data? Or just skip. Usually skip.
+                    # breakdown[f"{meas_key}"] = {"loss": 1e6, "rms": 100.0, "align": 0.0, "pts": 0}
                     continue
 
-                # ✅ 关键：每条曲线跑一个网表（你想要的调用关系）
+                # ✅ Critical: Pass the clean 'params' dictionary directly
+                # run_simulation MUST use the values in 'params' to write the .model card
                 sim_df = run_simulation(params, geo_cfg, mode="IV", iv_task=curve)
 
                 loss, rms, align_ratio, merged = self._align_and_score_iv(
-                    sim_df, meas_df, loss_mode=loss_mode, round_ndigits=3
+                    sim_df, meas_df, loss_mode=loss_mode, round_ndigits=3, W=current_W, L=current_L,
+                    shape_scale=shape_weight_scale
                 )
 
-                # 加权（可按几何权重）
+                # Weighting (by geometry weight)
                 w = float(GEOMETRIES[geo].get("weight", 1.0))
                 loss_list.append(loss * w)
                 rms_list.append(rms)
@@ -307,7 +423,7 @@ class SpiceDriver:
                     "pts": int(len(merged))
                 }
 
-                # debug 导出
+                # Debug export
                 if debug_align:
                     tag = f"{stage_name}_{meas_key}".replace("/", "_").replace("\\", "_")
                     try:
@@ -317,17 +433,14 @@ class SpiceDriver:
                     except Exception:
                         pass
 
-        # 6) 汇总
+        # 6) Summary
         if not loss_list:
             total_loss = 1e6
         else:
-            # 已经乘了权重，做一个简单平均（你后续会重写）
             total_loss = float(np.mean(loss_list))
 
         total_rms = float(max(rms_list)) if rms_list else 100.0
 
-        # 给 main 用的 align 输出：你可以打印这个
-        # 也可以自己改成平均 align
         return {
             "loss": total_loss,
             "rms": total_rms,

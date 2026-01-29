@@ -42,12 +42,56 @@ def convert_hspice_number(val_str):
 
 
 def _patch_model_card(raw_content, params):
-    """将参数写入模型卡字符串"""
+    """
+    [核心逻辑] "精准手术刀"模式
+    1. 接收原始文件内容 (raw_content)
+    2. 遍历 params 字典 (只包含当前需要修改的 active 参数 + 历史积累的最优参数)
+    3. 在 raw_content 里找到对应的 "key=value"，原地替换数值
+    4. 如果 raw_content 里找不到某个 key (说明是新加的)，则追加到 .model 行下方
+    """
     content = raw_content
+
+    # 记录哪些参数被成功替换了
+    replaced_keys = set()
+
     for key, val in params.items():
+        if val is None: continue
+
+        # 🟢 正则替换：查找 "key = xxx" 或 "key=xxx"
+        # \b 确保全字匹配 (防止 'vth0' 匹配到 'wvth0')
+        # (['\"]?[\d\.\+\-eE]+['\"]?) 匹配原本的数值 (支持科学计数法)
         pattern = re.compile(fr"(\b{key}\b\s*=\s*)(['\"]?[\d\.\+\-eE]+['\"]?)", re.IGNORECASE)
+
         if pattern.search(content):
+            # 原地替换数值，保留原本的格式/空格
             content = pattern.sub(fr"\g<1>{val:.6g}", content)
+            replaced_keys.add(key)
+
+    # 🔴 处理原文件中不存在的新参数 (Append 模式)
+    # 如果你的 Stage_5 文件里已经有了所有参数，这步通常用不到，但为了防万一必须加上
+    missing_keys = [k for k in params.keys() if k not in replaced_keys]
+
+    if missing_keys:
+        # 找到 .model 定义行，在下面插入新参数
+        model_line_pattern = re.compile(r"(^\s*\.model\s+.*$)", re.MULTILINE | re.IGNORECASE)
+        match = model_line_pattern.search(content)
+
+        if match:
+            # 在 .model 这一行后面，追加 + key=val
+            insertion = ""
+            for k in missing_keys:
+                if params[k] is not None:
+                    insertion += f"\n+ {k}={params[k]:.6g}"
+
+            original_line = match.group(0)
+            new_block = original_line + insertion
+            content = content.replace(original_line, new_block, 1)
+        else:
+            # 找不到 .model 行（极少见），追加到文件末尾
+            for k in missing_keys:
+                if params[k] is not None:
+                    content += f"\n.param {k}={params[k]:.6g}"
+
     return content
 
 
@@ -397,17 +441,25 @@ def run_simulation(params_dict, sim_config, mode=None, iv_task='all'):
         unique_id = uuid.uuid4().hex[:8]
         sp_file = temp_dir / f"turbo_{geo_name}_{iv_task}_{unique_id}.sp"
         lis_file = sp_file.with_suffix('.lis')
+
+        # 🟢 临时模型文件 (这就是你说的"复制一份")
         model_temp = temp_dir / f"turbo_model_{unique_id}.l"
 
         try:
+            # 1. 验证基准模型文件存在
             if not Path(MODEL_CARD_PATH).exists():
-                print(f"❌ 模型路径错误: {MODEL_CARD_PATH}")
+                print(f"❌ 基准模型文件不存在: {MODEL_CARD_PATH}")
                 return pd.DataFrame()
 
+            # 2. 读取基准文件 (Copy)
             raw_model = Path(MODEL_CARD_PATH).read_text(encoding='utf-8', errors='ignore')
+
+            # 3. 执行"手术" (Modify) -> 生成临时模型
+            # params_dict 包含了 current_best_params (历史) + active_params (当前尝试)
             patched_model = _patch_model_card(raw_model, params_dict)
             model_temp.write_text(patched_model, encoding='utf-8')
 
+            # 4. 生成网表 (引用这个临时的、修改过的 .l 文件)
             model_path_str = str(model_temp.resolve()).replace('\\', '/')
             netlist_content = generate_netlist(model_path_str, sim_config, mode=mode, iv_task=iv_task)
             sp_file.write_text(netlist_content, encoding='utf-8')
