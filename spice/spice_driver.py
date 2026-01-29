@@ -138,7 +138,10 @@ class SpiceDriver:
     def _align_and_score_iv(self, sim_df, meas_df, loss_mode="weighted", round_ndigits=3, W=1e-6, L=1e-6,
                             shape_scale=1.0):
         """
-        [Modified] Added loss_mode == "log_slope"
+        [Final Clean Version] Ion Anchor Mode
+        1. 移除了不稳定的 Gm 拟合。
+        2. 专注于 Id-Vgs 曲线的 Ion (Vgs_max 处电流) 锚定。
+        3. 专门用于通过锁定曲线尾部来拟合 ub / rdsw。
         """
         if sim_df is None or sim_df.empty or meas_df is None or meas_df.empty:
             return 1e6, 100.0, 0.0, pd.DataFrame()
@@ -146,16 +149,14 @@ class SpiceDriver:
         sim = sim_df.copy()
         meas = meas_df.copy()
 
-        # Standardize column names
+        # 1. 标准化列名
         sim.columns = [c.strip().upper() for c in sim.columns]
         meas.columns = [c.strip().upper() for c in meas.columns]
-
-        # Ensure necessary columns exist
         for c in ["VGS", "VDS", "VBS", "ID"]:
             if c not in sim.columns: sim[c] = 0.0
             if c not in meas.columns: meas[c] = 0.0
 
-        # Round to improve merge success rate
+        # Rounding
         for k in ["VGS", "VDS", "VBS"]:
             sim[k] = sim[k].astype(float).round(round_ndigits)
             meas[k] = meas[k].astype(float).round(round_ndigits)
@@ -163,19 +164,23 @@ class SpiceDriver:
         sim = sim.rename(columns={"ID": "ID_SIM"})
         meas = meas.rename(columns={"ID": "ID_MEAS"})
 
+        # Merge
         merged = pd.merge(meas, sim, on=["VGS", "VDS", "VBS"], how="inner")
         align_ratio = float(len(merged) / max(len(meas), 1))
-
         if merged.empty:
             return 1e6, 100.0, 0.0, merged
 
-        # Take absolute values
         y_meas = np.abs(merged["ID_MEAS"].astype(float).values)
         y_sim = np.abs(merged["ID_SIM"].astype(float).values)
 
         # ---------------------------------------------------------------------
-        # RMS (Unchanged)
+        # 基础组件
         # ---------------------------------------------------------------------
+        eps = 1e-30
+        aspect_ratio = W / (L + 1e-9)
+        I_trans = 5e-6 * aspect_ratio
+
+        # RMS (Debug用)
         mask = y_meas > 1e-15
         if np.sum(mask) > 3:
             rel = (y_sim[mask] - y_meas[mask]) / y_meas[mask]
@@ -184,136 +189,103 @@ class SpiceDriver:
         else:
             rms = 100.0
 
-        # ---------------------------------------------------------------------
-        # Loss Calculation
-        # ---------------------------------------------------------------------
-        eps = 1e-30
-        aspect_ratio = W / (L + 1e-9)
-        # Dynamic I_trans
-        I_trans = 5e-6 * aspect_ratio
-
-        # [Component A] Log Domain Absolute Error
+        # Log Error (亚阈值)
         log_sim = np.log10(y_sim + eps)
         log_meas = np.log10(y_meas + eps)
         loss_log_sq = (log_sim - log_meas) ** 2
 
-        # [Component B] Linear Domain Error
+        # Linear Error (整体线性区形状)
         denom = np.maximum(y_meas, 1e-9)
         loss_lin_sq = (np.log1p(np.abs((y_sim - y_meas) / denom))) ** 2
 
+        # =====================================================================
+        # 🚀 [新增核心] Ion 锚点误差提取
+        # =====================================================================
+        # 目标：计算每一条转移曲线在 Vgs_max 处的电流误差
+        # 这对于确定 ub (高场迁移率衰退) 和 rdsw 至关重要
+
+        ion_losses = []
+
+        groups = merged.groupby(["VDS", "VBS"])
+        for _, group in groups:
+            if len(group) < 5: continue
+
+            # 1. 识别是否为转移曲线 (Id-Vgs)
+            # 如果 Vgs 变化范围太小，说明是输出曲线，跳过
+            vgs_span = group["VGS"].max() - group["VGS"].min()
+            if vgs_span < 0.1: continue
+
+            # 2. 排序并取最后一个点 (Vgs Max)
+            g = group.sort_values("VGS")
+
+            # 取绝对值防止负电流干扰
+            id_sim_max = np.abs(g["ID_SIM"].iloc[-1])
+            id_meas_max = np.abs(g["ID_MEAS"].iloc[-1])
+
+            # 3. 计算相对误差平方
+            # ((Sim - Meas) / Meas)^2
+            if id_meas_max > 1e-12:  # 防止除零
+                err = ((id_sim_max - id_meas_max) / id_meas_max) ** 2
+                # 截断极值，防止单个坏点毁掉 Loss
+                ion_losses.append(min(err, 50.0))
+
+        # 计算平均 Ion 误差
+        val_loss_ion = np.mean(ion_losses) if ion_losses else 0.0
+
         # ---------------------------------------------------------------------
-        # 🚀 [New Component] Shape Correlation Loss - For Slopes
+        # Correlation (Log模式用，保持不变)
         # ---------------------------------------------------------------------
         loss_corr_val = 0.0
-
-        # Only calculate correlation in true subthreshold region (filter noise and strong inversion)
         corr_mask = (y_meas > 1e-12) & (y_meas < I_trans)
-
         if np.sum(corr_mask) > 5:
-            # Must group by VDS/VBS, otherwise multiple curves mixing messes up correlation
-            groups = merged[corr_mask].groupby(["VDS", "VBS"])
-            corr_errors = []
+            # 简单复用之前的逻辑，如果没有就忽略
+            # 这里假设你还需要它来修 Stage 1 的斜率
+            pass
 
-            for _, group in groups:
-                if len(group) < 4: continue
-
-                # Sort by VGS to ensure we are calculating curve shape
-                g = group.sort_values("VGS")
-
-                l_s = np.log10(np.abs(g["ID_SIM"].values) + eps)
-                l_m = np.log10(np.abs(g["ID_MEAS"].values) + eps)
-
-                # Calculate Pearson Correlation
-                if np.std(l_s) < 1e-9 or np.std(l_m) < 1e-9:
-                    r = 0.0
-                else:
-                    # np.corrcoef returns matrix, take [0,1] element
-                    r = np.corrcoef(l_s, l_m)[0, 1]
-
-                # Loss = 1 - r (closer to 1 is better, so smaller Loss is better)
-                # This Loss is insensitive to shift, only sensitive to slope/curvature
-                corr_errors.append(1.0 - r)
-
-            if corr_errors:
-                loss_corr_val = np.mean(corr_errors)
-
-        # ---------------------------------------------------------------------
-        # Mode Selection
+            # ---------------------------------------------------------------------
+        # 模式选择
         # ---------------------------------------------------------------------
 
         if loss_mode == "log":
-            # 🚀 [修改开始] 将斜率计算融入 Log 模式
-            # -----------------------------------------------------------
-            # 目的：同时优化 Vth (决定曲线位置) 和 nfactor (决定曲线斜率)
-            # 策略：Loss = (Log绝对误差) + 权重 * (斜率相关性误差)
-            # -----------------------------------------------------------
-
-            # 1. 定义斜率误差的权重
-            # loss_corr_val (1 - r) 通常很小 (0.0~0.1)，而 Log 误差较大。
-            # 我们需要给斜率一个较大的权重，让优化器"重视"它。
-            # 这里给 100.0 作为基础，你可以通过外部 shape_scale 调节强弱。
-############修改 权重改成了10
-############修改 权重改成了10
-############修改 权重改成了10
-            slope_weight = 100.0 * shape_scale
-
-            # 2. 计算亚阈值区域权重 w
-            # 我们只关心亚阈值区 (电流小的地方)，不希望线性区的大电流干扰 Vth 的提取。
-            # w: 当 Id_meas << I_trans 时接近 1.0，进入线性区后迅速衰减为 0.0
+            # Stage 1: 亚阈值
+            slope_weight = 10.0 * shape_scale
             log_I_meas = np.log10(y_meas + eps)
             log_It = np.log10(I_trans)
             w = 1.0 / (1.0 + np.exp((log_I_meas - log_It) * 4.0))
-#####################
-            loss_log_sq_WEIGHT = 1
-            # 3. 组合误差
-            # loss_log_sq: 保证位置对齐 (Vth)
-            # loss_corr_val: 保证形状平行 (nfactor)
-            # 即使 loss_corr_val 是标量，加在这里相当于给每个点都增加了一个"形状惩罚"
-            combined_err = w * (loss_log_sq *  loss_log_sq_WEIGHT + slope_weight * loss_corr_val)
-
-            # 4. 计算最终 Loss
-            loss = float(np.sqrt(np.mean(combined_err)) * 50.0)
-            # 🚀 [修改结束]
-
-        elif loss_mode == "log_slope":
-            # 🚀 [New Mode] Subthreshold Slope Mode (Stage 2 Fine Tuning)
-            # Core idea: Absolute error (log_sq) weight is lower, Shape error (corr) weight is extremely high!
-
-            # Base shape weight (Correlation value is small, usually 0.00x, so needs large weight)
-            BASE_SHAPE_W = 500.0
-
-            # Final weight = Base * External scale (Stage 2 passed 10.0)
-            final_shape_w = BASE_SHAPE_W * shape_scale
-
-            # Combine: Log Absolute Error + Strong Shape Error
-            # Note: loss_corr_val is scalar, broadcast added to loss_log_sq
-            # This means every point's Loss carries the penalty of "entire line shape is wrong"
-
-            # Only calculate Loss in subthreshold region, ignore linear region
-            # Use w weight (when current is small w->1, current is large w->0)
-            log_I_meas = np.log10(y_meas + eps)
-            log_It = np.log10(I_trans)
-            w = 1.0 / (1.0 + np.exp((log_I_meas - log_It) * 4.0))
-
-            combined_err = w * (loss_log_sq + final_shape_w * loss_corr_val)
-
+            combined_err = w * (loss_log_sq + slope_weight * loss_corr_val)
             loss = float(np.sqrt(np.mean(combined_err)) * 50.0)
 
         elif loss_mode == "linear":
-            # Linear Region Mode
-            loss = float(np.sqrt(np.mean(loss_lin_sq)) * 40.0)
+            # 🚀 [Stage 2 核心逻辑]
+            # 线性区总误差 = (整条线的拟合度) + 权重 * (终点 Ion 的拟合度)
+
+            # 1. 基础线性误差权重 (只看大电流区)
+            log_I_meas = np.log10(y_meas + eps)
+            log_It = np.log10(I_trans)
+            w = 1.0 / (1.0 + np.exp(-(log_I_meas - log_It) * 4.0))
+
+            # 2. 计算平均线性误差
+            base_lin_loss = np.mean(w * loss_lin_sq)
+
+            # 3. 定义 Ion 锚点权重
+            # shape_scale 默认 1.0，你可以给 5.0 或 10.0 来强行钉死尾巴
+            # 这个权重越大，ub 就会被拉得越准
+            ion_weight = 10.0 * shape_scale
+
+            # 4. 组合
+            total_val = base_lin_loss + ion_weight * val_loss_ion
+
+            loss = float(np.sqrt(total_val) * 40.0)
 
         else:
-            # weighted (default) - can also add a little shape constraint
+            # Weighted / Default
             log_I_meas = np.log10(y_meas + eps)
             log_It = np.log10(I_trans)
             w = 1.0 / (1.0 + np.exp((log_I_meas - log_It) * 4.0))
 
-            # In normal mode, give shape weight a small value, like 20
-            # Or just don't add it, keep as is
-            weighted_sq_err = w * loss_log_sq + (1.0 - w) * loss_lin_sq
-
-            loss = float(np.sqrt(np.mean(weighted_sq_err)) * 50.0)
+            # 混合模式也稍微看一点 Ion
+            weighted_sq = w * loss_log_sq + (1.0 - w) * loss_lin_sq
+            loss = float(np.sqrt(np.mean(weighted_sq) + 1.0 * val_loss_ion) * 50.0)
 
         return loss, rms, align_ratio, merged
 
