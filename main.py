@@ -219,7 +219,7 @@ def main():
             agent = HeterogeneousTurboAgent(
                 bounds=bounds_tensor,
                 active_param_names=active_names,
-                n_trust_regions=4,
+                n_trust_regions=2,
                 batch_size=BATCH_SIZE
             )
 
