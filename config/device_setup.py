@@ -220,7 +220,7 @@ EXTRACTION_STAGES_IV_SHORT = [
         "description": "短沟道参数全局微调",
         # 激活所有短沟道相关参数
         "active_params": [
-              "lpe0", "lpeb", "cdsc", "lint", "lua", "lub", "luc", "dsub", "eta0", "etab", "vsat", "lags", "la0", "drout", "rdsw", "pclm"
+               "lint", "lua", "lub", "luc", "dsub", "eta0", "etab", "vsat", "lags", "la0", "drout", "rdsw", "pclm" #"lpe0", "lpeb", "cdsc",
         ],
         "target_curves": ["all"],
         "target_geometry": "short",
@@ -232,7 +232,7 @@ EXTRACTION_STAGES_IV_SHORT = [
 ]
 PIPELINES = {
     #"cv": EXTRACTION_STAGES_CV,
-    "iv_long": EXTRACTION_STAGES_IV_LONG,
+    #"iv_long": EXTRACTION_STAGES_IV_LONG,
     "iv_short": EXTRACTION_STAGES_IV_SHORT  # 新增
 
 }

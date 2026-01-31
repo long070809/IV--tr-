@@ -138,10 +138,11 @@ class SpiceDriver:
     def _align_and_score_iv(self, sim_df, meas_df, loss_mode="weighted", round_ndigits=3, W=1e-6, L=1e-6,
                             shape_scale=1.0):
         """
-        [Final Clean Version] Ion Anchor Mode
-        1. 移除了不稳定的 Gm 拟合。
-        2. 专注于 Id-Vgs 曲线的 Ion (Vgs_max 处电流) 锚定。
-        3. 专门用于通过锁定曲线尾部来拟合 ub / rdsw。
+        [User Requested Final Version + Physics Derivatives]
+
+        Step 1 (vth_VBS0): 保持原样 (纯亚阈值，无干扰)。
+        Step 2 (log): 保持原样 (修体效应)。
+        Step 3 (linear): 🚀 新增 Gm/Gds 导数拟合，解决迁移率和饱和区问题。
         """
         if sim_df is None or sim_df.empty or meas_df is None or meas_df.empty:
             return 1e6, 100.0, 0.0, pd.DataFrame()
@@ -149,7 +150,7 @@ class SpiceDriver:
         sim = sim_df.copy()
         meas = meas_df.copy()
 
-        # 1. 标准化列名
+        # 1. Standardize
         sim.columns = [c.strip().upper() for c in sim.columns]
         meas.columns = [c.strip().upper() for c in meas.columns]
         for c in ["VGS", "VDS", "VBS", "ID"]:
@@ -166,6 +167,13 @@ class SpiceDriver:
 
         # Merge
         merged = pd.merge(meas, sim, on=["VGS", "VDS", "VBS"], how="inner")
+
+        # 🚀 [Filter 1] vth_VBS0 模式只看 Vbs=0
+        if loss_mode == "vth_VBS0":
+            merged = merged[np.abs(merged["VBS"]) < 0.01]
+            if merged.empty:
+                return 1e6, 100.0, 0.0, merged
+
         align_ratio = float(len(merged) / max(len(meas), 1))
         if merged.empty:
             return 1e6, 100.0, 0.0, merged
@@ -174,80 +182,164 @@ class SpiceDriver:
         y_sim = np.abs(merged["ID_SIM"].astype(float).values)
 
         # ---------------------------------------------------------------------
-        # 基础组件
+        # Components (基础组件)
         # ---------------------------------------------------------------------
         eps = 1e-30
         aspect_ratio = W / (L + 1e-9)
         I_trans = 5e-6 * aspect_ratio
 
-        # RMS (Debug用)
-        mask = y_meas > 1e-15
-        if np.sum(mask) > 3:
-            rel = (y_sim[mask] - y_meas[mask]) / y_meas[mask]
+        # RMS (Debug)
+        # 修正：先定义 mask 防止报错
+        lin_mask = y_meas > 1e-12
+
+        if np.sum(lin_mask) > 3:
+            rel = (y_sim[lin_mask] - y_meas[lin_mask]) / y_meas[lin_mask]
             rms = float(np.sqrt(np.mean(rel ** 2)) * 100.0)
             rms = min(rms, 100.0)
         else:
             rms = 100.0
 
-        # Log Error (亚阈值)
+        # Log & Linear Errors
         log_sim = np.log10(y_sim + eps)
         log_meas = np.log10(y_meas + eps)
         loss_log_sq = (log_sim - log_meas) ** 2
 
-        # Linear Error (整体线性区形状)
-        denom = np.maximum(y_meas, 1e-9)
-        loss_lin_sq = (np.log1p(np.abs((y_sim - y_meas) / denom))) ** 2
+        # 改进的 Linear Error 计算：
+        # 初始化为0
+        loss_lin_sq = np.zeros_like(y_meas)
+        # 只计算大电流部分的相对误差平方 (避免除以零，且关注强反型)
+        if np.sum(lin_mask) > 0:
+            loss_lin_sq[lin_mask] = ((y_sim[lin_mask] - y_meas[lin_mask]) / y_meas[lin_mask]) ** 2
 
         # =====================================================================
-        # 🚀 [新增核心] Ion 锚点误差提取
+        # 🚀 [新增核心] 物理导数误差 (Gm 和 Gds)
         # =====================================================================
-        # 目标：计算每一条转移曲线在 Vgs_max 处的电流误差
-        # 这对于确定 ub (高场迁移率衰退) 和 rdsw 至关重要
+        # 目的：通过拟合斜率，强制 ua, ub, vsat 归位
+        val_loss_derivative = 0.0
 
-        ion_losses = []
+        # 只有 linear 模式才开启这个计算 (节省算力)
+        if loss_mode == "linear":
+            val_loss_gm = 0.0
+            val_loss_gds = 0.0
 
-        groups = merged.groupby(["VDS", "VBS"])
-        for _, group in groups:
-            if len(group) < 5: continue
+            gm_errors = []
+            gds_errors = []
 
-            # 1. 识别是否为转移曲线 (Id-Vgs)
-            # 如果 Vgs 变化范围太小，说明是输出曲线，跳过
-            vgs_span = group["VGS"].max() - group["VGS"].min()
-            if vgs_span < 0.1: continue
+            # --- 1. 计算 Gm (Id-Vg 形状) ---
+            if "VDS" in merged.columns:
+                groups_vg = merged.groupby(["VDS", "VBS"])
+                for _, group in groups_vg:
+                    if len(group) < 5: continue
+                    if (group["VGS"].max() - group["VGS"].min()) > 0.1:
+                        g = group.sort_values("VGS")
+                        id_s, id_m = np.abs(g["ID_SIM"].values), np.abs(g["ID_MEAS"].values)
+                        x = g["VGS"].values
 
-            # 2. 排序并取最后一个点 (Vgs Max)
-            g = group.sort_values("VGS")
+                        gm_s = np.gradient(id_s, x)
+                        gm_m = np.gradient(id_m, x)
 
-            # 取绝对值防止负电流干扰
-            id_sim_max = np.abs(g["ID_SIM"].iloc[-1])
-            id_meas_max = np.abs(g["ID_MEAS"].iloc[-1])
+                        # 强反型区
+                        valid_idx = id_m > I_trans
+                        if np.sum(valid_idx) > 3:
+                            # Gm 用相对误差通常没问题
+                            denom = np.maximum(np.abs(gm_m[valid_idx]), 1e-12)
+                            err = ((gm_s[valid_idx] - gm_m[valid_idx]) / denom) ** 2
+                            gm_errors.append(np.mean(err))
 
-            # 3. 计算相对误差平方
-            # ((Sim - Meas) / Meas)^2
-            if id_meas_max > 1e-12:  # 防止除零
-                err = ((id_sim_max - id_meas_max) / id_meas_max) ** 2
-                # 截断极值，防止单个坏点毁掉 Loss
-                ion_losses.append(min(err, 50.0))
+            # --- 2. 计算 Gds (Id-Vd 形状 - 饱和特性) ---
+            if "VGS" in merged.columns:
+                groups_vd = merged.groupby(["VGS", "VBS"])
+                for _, group in groups_vd:
+                    if len(group) < 5: continue
+                    if (group["VDS"].max() - group["VDS"].min()) > 0.1:
+                        g = group.sort_values("VDS")
+                        id_s, id_m = np.abs(g["ID_SIM"].values), np.abs(g["ID_MEAS"].values)
+                        x = g["VDS"].values
 
-        # 计算平均 Ion 误差
-        val_loss_ion = np.mean(ion_losses) if ion_losses else 0.0
+                        gds_s = np.gradient(id_s, x)
+                        gds_m = np.gradient(id_m, x)
 
-        # ---------------------------------------------------------------------
-        # Correlation (Log模式用，保持不变)
-        # ---------------------------------------------------------------------
+                        # 1. 找到最大 Gds (线性区峰值)
+                        max_gds_m = np.max(np.abs(gds_m))
+
+                        # 2. 定义"关键形状区" (Active Region Mask)
+                        # 只要 Gds > 2% 的峰值，就认为是关键区域 (包含了线性区 + 膝盖区 + 刚进入饱和的瞬间)
+                        # 深度饱和区 (Gds ~ 0) 被排除在外
+                        active_region_mask = np.abs(gds_m) > (0.1 * max_gds_m)
+
+                        # 3. 使用 Log 域误差 (保留这个优点，平衡数量级)
+                        gds_s_safe = np.maximum(gds_s, 1e-12)
+                        gds_m_safe = np.maximum(gds_m, 1e-12)
+                        log_gds_s = np.log10(gds_s_safe)
+                        log_gds_m = np.log10(gds_m_safe)
+
+                        base_err = (log_gds_s - log_gds_m) ** 2
+
+                        # 4. 动态权重注入
+                        # 关键区域：权重 x100 (强迫 Rdsw 和 Vsat 同时归位)
+                        # 饱和区域：权重 x1 (由 Pclm 负责，不给太大压力)
+                        weights = np.ones_like(base_err)
+                        weights[active_region_mask] = 100.0  # 这里的权重一定要给够！
+
+                        # 计算加权平均误差
+                        weighted_err = np.mean(base_err * weights)
+                        gds_errors.append(weighted_err)
+
+            if gm_errors: val_loss_gm = np.mean(gm_errors)
+            if gds_errors: val_loss_gds = np.mean(gds_errors)
+
+        # =====================================================================
+        # Ion Anchor & Correlation (保持原样)
+        # =====================================================================
+        val_loss_ion = 0.0
+        if loss_mode != "vth_VBS0":
+            ion_losses = []
+            groups = merged.groupby(["VDS", "VBS"])
+            for _, group in groups:
+                if len(group) < 5 or (group["VGS"].max() - group["VGS"].min()) < 0.1: continue
+                g = group.sort_values("VGS")
+                id_s = np.abs(g["ID_SIM"].iloc[-1])
+                id_m = np.abs(g["ID_MEAS"].iloc[-1])
+                if id_m > 1e-12: ion_losses.append(min(((id_s - id_m) / id_m) ** 2, 50.0))
+            val_loss_ion = np.mean(ion_losses) if ion_losses else 0.0
+
         loss_corr_val = 0.0
         corr_mask = (y_meas > 1e-12) & (y_meas < I_trans)
         if np.sum(corr_mask) > 5:
-            # 简单复用之前的逻辑，如果没有就忽略
-            # 这里假设你还需要它来修 Stage 1 的斜率
-            pass
+            l_s = log_sim[corr_mask]
+            l_m = log_meas[corr_mask]
+            if np.std(l_s) > 1e-6 and np.std(l_m) > 1e-6:
+                r = np.corrcoef(l_s, l_m)[0, 1]
+                loss_corr_val = 1.0 - r
 
-            # ---------------------------------------------------------------------
-        # 模式选择
+        # ---------------------------------------------------------------------
+        # Mode Selection (模式选择)
         # ---------------------------------------------------------------------
 
-        if loss_mode == "log":
-            # Stage 1: 亚阈值
+        if loss_mode == "vth_VBS0":
+            # 🚀 [Step 1 纯净亚阈值版]
+            # 保持你之前的完美逻辑：只看 Log + Corr
+            valid_mask = (y_meas > 1e-10) & (y_meas < I_trans)
+
+            if np.sum(valid_mask) > 3:
+                term_log = np.mean(loss_log_sq[valid_mask])
+
+                # 在纯净区重算 Corr
+                l_s_pure = log_sim[valid_mask]
+                l_m_pure = log_meas[valid_mask]
+                term_corr = 0.0
+                if np.std(l_s_pure) > 1e-6 and np.std(l_m_pure) > 1e-6:
+                    r = np.corrcoef(l_s_pure, l_m_pure)[0, 1]
+                    term_corr = 1.0 - r
+            else:
+                term_log = 100.0
+                term_corr = 1.0
+
+            combined = 100.0 * term_log + 50.0 * term_corr
+            loss = float(np.sqrt(combined))
+
+        elif loss_mode == "log":
+            # Step 2: Body Effect
             slope_weight = 10.0 * shape_scale
             log_I_meas = np.log10(y_meas + eps)
             log_It = np.log10(I_trans)
@@ -256,36 +348,222 @@ class SpiceDriver:
             loss = float(np.sqrt(np.mean(combined_err)) * 50.0)
 
         elif loss_mode == "linear":
-            # 🚀 [Stage 2 核心逻辑]
-            # 线性区总误差 = (整条线的拟合度) + 权重 * (终点 Ion 的拟合度)
+            # 🚀 [Step 3: Linear & Mobility & Saturation]
+            # 修改点：增加了导数误差 (val_loss_derivative)
 
-            # 1. 基础线性误差权重 (只看大电流区)
+            # 1. 基础线性误差 (Pixel-wise) - 关注大电流
             log_I_meas = np.log10(y_meas + eps)
             log_It = np.log10(I_trans)
-            w = 1.0 / (1.0 + np.exp(-(log_I_meas - log_It) * 4.0))
+            # 这里的 Sigmoid 是为了让线性误差只在强反型区生效
+            w_lin = 1.0 / (1.0 + np.exp(-(log_I_meas - log_It) * 4.0))
+            base_lin_loss = np.mean(w_lin * loss_lin_sq)
 
-            # 2. 计算平均线性误差
-            base_lin_loss = np.mean(w * loss_lin_sq)
+            weight_gm = 10.0 * shape_scale
 
-            # 3. 定义 Ion 锚点权重
-            # shape_scale 默认 1.0，你可以给 5.0 或 10.0 来强行钉死尾巴
-            # 这个权重越大，ub 就会被拉得越准
-            ion_weight = 10.0 * shape_scale
+            # 🚀 Gds 决定输出曲线平坦度 (vsat, clm)
+            # 因为我们用了归一化误差，数值较小，给个大权重强迫它修饱和区
+            weight_gds = 50.0 * shape_scale
 
-            # 4. 组合
-            total_val = base_lin_loss + ion_weight * val_loss_ion
+            # 3. 终点误差 (Ion)
+            # 稍微降低一点 Ion 权重，不要让它为了这就牺牲形状
+            ion_weight = 2.0 * shape_scale
+
+            # 组合
+            total_val = (base_lin_loss +
+                         weight_gm * val_loss_gm +
+                         weight_gds * val_loss_gds + ion_weight * val_loss_ion)
 
             loss = float(np.sqrt(total_val) * 40.0)
 
         else:
-            # Weighted / Default
-            log_I_meas = np.log10(y_meas + eps)
-            log_It = np.log10(I_trans)
-            w = 1.0 / (1.0 + np.exp((log_I_meas - log_It) * 4.0))
 
-            # 混合模式也稍微看一点 Ion
-            weighted_sq = w * loss_log_sq + (1.0 - w) * loss_lin_sq
-            loss = float(np.sqrt(np.mean(weighted_sq) + 1.0 * val_loss_ion) * 50.0)
+            # 🚀 [Global Polish Mode] (Stage 2)
+
+            # 策略：不分步骤，全域提取。但是对 Id-Vg 和 Id-Vd 采取不同的考核标准。
+
+            # 放弃亚阈值关注 (Log误差)，专注于强反型区 (Linear误差) 和 形状 (Gm/Gds)。
+
+
+            loss_components = {
+
+                "idvg_lin": [],  # 转移曲线数值误差
+
+                "idvg_gm": [],  # 转移曲线斜率误差 (Mobility)
+
+                "idvd_lin": [],  # 输出曲线数值误差
+
+                "idvd_gds": []  # 输出曲线电导误差 (Saturation/Knee)
+
+            }
+
+            # =========================================================
+
+            # Part A: 处理 Id-Vg 转移特性 (按 VDS, VBS 分组)
+
+            # =========================================================
+
+            if "VDS" in merged.columns:
+
+                groups_vg = merged.groupby(["VDS", "VBS"])
+
+                for _, group in groups_vg:
+
+                    if len(group) < 5: continue
+
+                    # 判定为 Id-Vg 扫描
+
+                    if (group["VGS"].max() - group["VGS"].min()) > 0.1:
+
+                        g = group.sort_values("VGS")
+
+                        # 1. 准备数据 (只看强反型区 Id > I_trans)
+
+                        # 这样可以排除亚阈值噪声，专注于线性区和迁移率
+
+                        mask = np.abs(g["ID_MEAS"]) > I_trans
+
+                        if np.sum(mask) < 3: continue
+
+                        id_s = np.abs(g["ID_SIM"].values)[mask]
+
+                        id_m = np.abs(g["ID_MEAS"].values)[mask]
+
+                        x = g["VGS"].values[mask]  # 对应的 Vg
+
+                        # 2. Id-Vg Linear Error (数值误差)
+
+                        # 使用相对误差平方
+
+                        lin_err = ((id_s - id_m) / id_m) ** 2
+
+                        loss_components["idvg_lin"].append(np.mean(lin_err))
+
+                        # 3. Gm Error (斜率误差) -> 约束 U0, Ua, Ub
+
+                        # 注意：要在原始数据上算梯度，再 Mask，否则梯度在边界会错
+
+                        # 这里简化处理：假设 mask 是连续的高电流区
+
+                        gm_s = np.gradient(id_s, x)
+
+                        gm_m = np.gradient(id_m, x)
+
+                        denom_gm = np.maximum(np.abs(gm_m), 1e-12)
+
+                        gm_err = ((gm_s - gm_m) / denom_gm) ** 2
+
+                        loss_components["idvg_gm"].append(np.mean(gm_err))
+
+            # =========================================================
+
+            # Part B: 处理 Id-Vd 输出特性 (按 VGS, VBS 分组)
+
+            # =========================================================
+
+            if "VGS" in merged.columns:
+
+                groups_vd = merged.groupby(["VGS", "VBS"])
+
+                for _, group in groups_vd:
+
+                    if len(group) < 5: continue
+
+                    # 判定为 Id-Vd 扫描
+
+                    if (group["VDS"].max() - group["VDS"].min()) > 0.1:
+
+                        g = group.sort_values("VDS")
+
+                        # 1. 准备数据 (同样只看强反型区，不过 Id-Vd 通常都是大的)
+
+                        mask = np.abs(g["ID_MEAS"]) > I_trans
+
+                        if np.sum(mask) < 3: continue
+
+                        id_s = np.abs(g["ID_SIM"].values)  # 全量数据算梯度用
+
+                        id_m = np.abs(g["ID_MEAS"].values)
+
+                        x = g["VDS"].values
+
+                        # 2. Id-Vd Linear Error (数值误差) -> 约束 Rdsw, Vsat
+
+                        # 只计算 Mask 部分
+
+                        lin_err = ((id_s[mask] - id_m[mask]) / id_m[mask]) ** 2
+
+                        loss_components["idvd_lin"].append(np.mean(lin_err))
+
+                        # 3. Gds Error (全域形状误差) -> 约束 Knee, Pclm
+
+                        # 沿用之前的 "Log-Gds + 关键区高权重" 策略
+
+                        gds_s = np.gradient(id_s, x)
+
+                        gds_m = np.gradient(id_m, x)
+
+                        max_gds_m = np.max(np.abs(gds_m))
+
+                        # 关键区：Gds > 2% 峰值 (线性区+膝盖)
+
+                        active_region_mask = np.abs(gds_m) > (0.02 * max_gds_m)
+
+                        gds_s_safe = np.maximum(gds_s, 1e-12)
+
+                        gds_m_safe = np.maximum(gds_m, 1e-12)
+
+                        base_gds_err = (np.log10(gds_s_safe) - np.log10(gds_m_safe)) ** 2
+
+                        # 权重注入
+
+                        gds_weights = np.ones_like(base_gds_err)
+
+                        gds_weights[active_region_mask] = 100.0  # 重点修膝盖
+
+                        weighted_gds_err = np.mean(base_gds_err * gds_weights)
+
+                        loss_components["idvd_gds"].append(weighted_gds_err)
+
+            # =========================================================
+
+            # Part C: 加权汇总
+
+            # =========================================================
+
+            # 计算各部分的平均 Loss，如果没有数据则为 0
+
+            val_idvg_lin = np.mean(loss_components["idvg_lin"]) if loss_components["idvg_lin"] else 0.0
+
+            val_idvg_gm = np.mean(loss_components["idvg_gm"]) if loss_components["idvg_gm"] else 0.0
+
+            val_idvd_lin = np.mean(loss_components["idvd_lin"]) if loss_components["idvd_lin"] else 0.0
+
+            val_idvd_gds = np.mean(loss_components["idvd_gds"]) if loss_components["idvd_gds"] else 0.0
+
+            # 🚀 最终权重分配 (根据经验调整)
+
+            # Id-Vg Linear : 1.0 (基准)
+
+            # Id-Vg Gm     : 10.0 (形状比数值重要，修迁移率)
+
+            # Id-Vd Linear : 1.0 (基准)
+
+            # Id-Vd Gds    : 50.0 (膝盖形状最难修，给最大权重)
+
+
+            total_val = (10.0 * val_idvg_lin +
+
+                         50.0 * val_idvg_gm +
+
+                         30.0 * val_idvd_lin +
+
+                         100.0 * val_idvd_gds)
+
+            # 加上 Ion 锚点防止漂移 (可选，权重给小点)
+
+            total_val += 50 * val_loss_ion
+
+            loss = float(np.sqrt(total_val) * 40.0)
 
         return loss, rms, align_ratio, merged
 

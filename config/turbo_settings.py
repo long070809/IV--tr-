@@ -9,8 +9,8 @@ DTYPE = torch.float64
 #模型和hspice路径
 
 HSPICE_CMD = r"C:\synopsys\Hspice_P-2019.06-SP1-1\WIN64\hspice.exe" # 修改为你的真实路径
-MODEL_CARD_PATH = r"D:\DeskTop\mn5_spice\model_nmos.l" # 修改为你的真实模型路径
-#MODEL_CARD_PATH = r"D:\DeskTop\CV-学习资料\turbo1\extraction_results\model_after_Stage_5_Global_Polish.l"# 修改为你的真实模型路径
+#MODEL_CARD_PATH = r"D:\DeskTop\mn5_spice\model_nmos.l" # 修改为你的真实模型路径
+MODEL_CARD_PATH = r"D:\DeskTop\CV-学习资料\turbo1\extraction_results\model_after_Stage_2_Polish.l"# 修改为你的真实模型路径
 
 
 
