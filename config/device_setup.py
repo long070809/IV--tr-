@@ -22,7 +22,7 @@ PARAM_MODULES = {
     # =====================================================
     "long": {
         # --- Threshold Voltage [cite: 773-774] ---
-        "vth0":    (0.5, 0.8),       # Nom: 0.752
+        "vth0":    (0.3, 0.8),       # Nom: 0.752
         "k1":      (0.4, 1.1),         # Nom: 0.895
         "k2":      (0.005, 0.015),     # Nom: 0.010
         #"k3":      (1.5, 2.5),         # Nom: 1.987
@@ -108,8 +108,8 @@ DEVICE_TYPE = "nmos"
 
 # ================= 4. 几何尺寸定义 =================
 GEOMETRIES = {
-    "long": {"W": 20e-6, "L": 20e-6, "weight": 2},
-    "short": {"W": 20e-6, "L": 0.6e-6, "weight": 1.5},
+    "long": {"W": 5e-6, "L": 20e-6, "weight": 2},
+    "short": {"W": 5e-6, "L": 0.18e-6, "weight": 1.5},
     "narrow": {"W": 0.22e-6, "L": 20e-6, "weight": 1.0},
     "small": {"W": 0.22e-6, "L": 0.6e-6, "weight": 1.0},
     "cv_macro": {"W": 1000e-6, "L": 10e-6, "nf": 100, "weight": 2}
@@ -117,8 +117,8 @@ GEOMETRIES = {
 
 # ================= 5. 测量文件路径 =================
 MEAS_FILES = {
-    "long": "die1_mn50_data_w_20p0_L_20p0_t_25p0.mea",
-    "short": "die1_mn50_data_w_20p0_L_0p6_t_25p0.mea",
+    "long": "5-20data.mea",
+    "short": "5-p18data.mea",
     "narrow": "die1_mn50_data_w_0p22_L_20p0_t_25p0.mea",
     "small": "die1_mn50_data_w_0p22_L_0p6_t_25p0.mea",
     "cv_macro": "MX_mn5_cgg_T25_die1.mea"
@@ -232,7 +232,7 @@ EXTRACTION_STAGES_IV_SHORT = [
 ]
 PIPELINES = {
     #"cv": EXTRACTION_STAGES_CV,
-    #"iv_long": EXTRACTION_STAGES_IV_LONG,
+    "iv_long": EXTRACTION_STAGES_IV_LONG,
     "iv_short": EXTRACTION_STAGES_IV_SHORT  # 新增
 
 }

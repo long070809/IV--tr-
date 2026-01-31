@@ -139,8 +139,8 @@ Vg g 0 -5.5
 .end
 """
 
-    # ===================== IV =====================
-    # 通用扫描源
+        # ===================== IV (Corrected Steps) =====================
+        # 通用扫描源
     header = f"""
 * User Customized IV Netlist (Split)
 .option post=1 nomod brief
@@ -158,18 +158,18 @@ M1 d g 0 b {model_name} W=W_dev L=L_dev NF=NF_dev
 .print dc i(M1)
 """
 
-    # ---- idvd：输出特性，两套 VBS，用 alter ----
+    # ---- idvd：输出特性，两套 VBS ----
     if iv_task == 'idvd':
         return header + f"""
-* X轴: Vds 0~5.5
+* X轴: Vds 0~1.98 (步长0.03)
 .param vx_start = 0
-.param vx_stop  = 5.5
-.param vx_step  = 0.05
+.param vx_stop  = 1.98
+.param vx_step  = 0.03
 
-* P轴: Vgs 1~5
-.param vp_start = 1
-.param vp_stop  = 5
-.param vp_step  = 1
+* P轴: Vgs 0.6~1.8 (步长0.3)
+.param vp_start = 0.6
+.param vp_stop  = 1.8
+.param vp_step  = 0.3
 
 .dc V_scan_x vx_start vx_stop vx_step V_scan_p vp_start vp_stop vp_step
 
@@ -179,25 +179,24 @@ E_g g 0 node_p 0 1.0
 E_b b 0 vol='0'
 
 .alter
-.title '2_Ids_Vds_Vgs_Vbs=-2'
-* 你之前就是两份 idvd：这里保留 alter（并且可改粗步长）
-.param vx_step = 0.1
-E_b b 0 vol='-2'
+.title '2_Ids_Vds_Vgs_Vbs=-1.8'
+* 数据文件中第二个Vbs条件是 -1.8V
+E_b b 0 vol='-1.8'
 .end
 """
 
-    # ---- idvg_low：转移特性 VDS=0.05，P轴扫描 VBS(0,-1,-2) ----
+    # ---- idvg_low：转移特性 VDS=0.05 ----
     if iv_task == 'idvg_low':
         return header + f"""
-* X轴: Vgs -0.3~5.5
+* X轴: Vgs -0.3~1.98 (步长0.03)
 .param vx_start = -0.3
-.param vx_stop  = 5.5
-.param vx_step  = 0.05
+.param vx_stop  = 1.98
+.param vx_step  = 0.03
 
-* P轴: Vbs 0~-2（负向扫描）
+* P轴: Vbs 0~-1.8 (步长-0.45)
 .param vp_start = 0
-.param vp_stop  = -2
-.param vp_step  = -1
+.param vp_stop  = -1.8
+.param vp_step  = -0.45
 
 .dc V_scan_x vx_start vx_stop vx_step V_scan_p vp_start vp_stop vp_step
 
@@ -208,38 +207,41 @@ E_b b 0 node_p 0 1.0
 .end
 """
 
-    # ---- idvg_high：转移特性 VDS=5 ----
+    # ---- idvg_high：转移特性 VDS=1.8 (原为5V，已修正) ----
     if iv_task == 'idvg_high':
         return header + f"""
-* X轴: Vgs -0.3~5.5
+* X轴: Vgs -0.3~1.98 (步长0.03)
 .param vx_start = -0.3
-.param vx_stop  = 5.5
-.param vx_step  = 0.05
+.param vx_stop  = 1.98
+.param vx_step  = 0.03
 
-* P轴: Vbs 0~-2（负向扫描）
+* P轴: Vbs 0~-1.8 (步长-0.45)
 .param vp_start = 0
-.param vp_stop  = -2
-.param vp_step  = -1
+.param vp_stop  = -1.8
+.param vp_step  = -0.45
 
 .dc V_scan_x vx_start vx_stop vx_step V_scan_p vp_start vp_stop vp_step
 
-.title '4_Ids_Vgs_Vbs_Vds=5'
-E_d d 0 vol='5'
+.title '4_Ids_Vgs_Vbs_Vds=1.8'
+* 数据显示高压扫描是在 Vds=1.8V (N18工艺)
+E_d d 0 vol='1.8'
 E_g g 0 node_x 0 1.0
 E_b b 0 node_p 0 1.0
 .end
 """
 
-    # ---- all：保留你原来的四块，兼容老代码 ----
-    # 直接复用你旧版内容（略做整理）
+    # ---- all：四合一，严格匹配步长 ----
     return header + f"""
-* Case 1/2: Output
+* 初始设置: Case 1 (Id-Vd, Vbs=0)
+* X轴: Vds
 .param vx_start = 0
-.param vx_stop  = 5.5
-.param vx_step  = 0.05
-.param vp_start = 1
-.param vp_stop  = 5
-.param vp_step  = 1
+.param vx_stop  = 1.98
+.param vx_step  = 0.03
+* P轴: Vgs
+.param vp_start = 0.6
+.param vp_stop  = 1.8
+.param vp_step  = 0.3
+
 .dc V_scan_x vx_start vx_stop vx_step V_scan_p vp_start vp_stop vp_step
 
 .title '1_Ids_Vds_Vgs_Vbs=0'
@@ -248,25 +250,31 @@ E_g g 0 node_p 0 1.0
 E_b b 0 vol='0'
 
 .alter
-.title '2_Ids_Vds_Vgs_Vbs=-2'
-.param vx_step = 0.1
-E_b b 0 vol='-2'
+.title '2_Ids_Vds_Vgs_Vbs=-1.8'
+* Case 2: Id-Vd, Vbs=-1.8
+E_b b 0 vol='-1.8'
 
 .alter
 .title '3_Ids_Vgs_Vbs_Vds=0.05'
+* Case 3: Id-Vg (Low), Vds=0.05
+* 切换扫描范围
+* X轴: Vgs
 .param vx_start = -0.3
-.param vx_stop  = 5.5
-.param vx_step  = 0.05
+.param vx_stop  = 1.98
+.param vx_step  = 0.03
+* P轴: Vbs
 .param vp_start = 0
-.param vp_stop  = -2
-.param vp_step  = -1
+.param vp_stop  = -1.8
+.param vp_step  = -0.45
+
 E_d d 0 vol='0.05'
 E_g g 0 node_x 0 1.0
 E_b b 0 node_p 0 1.0
 
 .alter
-.title '4_Ids_Vgs_Vbs_Vds=5'
-E_d d 0 vol='5'
+.title '4_Ids_Vgs_Vbs_Vds=1.8'
+* Case 4: Id-Vg (High), Vds=1.8
+E_d d 0 vol='1.8'
 .end
 """
 
