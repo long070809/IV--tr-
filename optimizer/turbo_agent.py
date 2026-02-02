@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# optimizer/turbo_agent.py [Version 2: Heuristic Diversity]
+# optimizer/turbo_agent.py [Fixed Version: Warmup + TR Move + Independent Restart]
 
 import math
 import time
@@ -11,7 +11,8 @@ from botorch.models import SingleTaskGP
 from botorch.models.transforms import Standardize
 from gpytorch.mlls import ExactMarginalLogLikelihood
 from botorch import fit_gpytorch_mll
-from botorch.acquisition import qLogExpectedImprovement
+#from botorch.acquisition import qLogExpectedImprovement
+from botorch.acquisition import qLogNoisyExpectedImprovement
 from botorch.optim import optimize_acqf
 from torch.quasirandom import SobolEngine
 from gpytorch.utils.errors import NotPSDError
@@ -24,7 +25,7 @@ class TurboState:
     dim: int
     batch_size: int
     length: float = 0.8
-    length_min: float = 0.05 ** 2
+    length_min: float = 0.2
     length_max: float = 1.6
     failure_counter: int = 0
     success_counter: int = 0
@@ -51,12 +52,20 @@ class HeterogeneousTurboAgent:
             raise ValueError(
                 f"Batch size {self.total_batch_size} must be divisible by n_trust_regions {self.n_trust_regions}")
 
-        base_warmup = 10 * self.total_batch_size
-        dim_warmup = 5 * self.dim
-        self.warmup_n = max(base_warmup, dim_warmup)
+        # 🚀 [逻辑修复 1] Warmup 策略
+        if self.dim <= 4:
+            # 低维模式: 固定 24 个点 (约 3 轮)
+            self.warmup_n = 24
+        else:
+            # 高维模式: 10 倍维度
+            self.warmup_n = 10 * self.dim
+
+        # 兜底：Warmup 点数不能少于 1 个 Batch
+        self.warmup_n = max(self.warmup_n, self.total_batch_size)
 
         print(
-            f"    ℹ️ [Agent B: Top-K Diversity] Dim={self.dim}, Batch={self.total_batch_size}, TRs={self.n_trust_regions}")
+            f"    ℹ️ [Agent B: Top-K Diversity] Dim={self.dim}, Batch={self.total_batch_size}, "
+            f"TRs={self.n_trust_regions}, Warmup={self.warmup_n}")
 
         self.train_X = torch.empty((0, self.dim), dtype=DTYPE, device=DEVICE)
         self.train_Y = torch.empty((0, 1), dtype=DTYPE, device=DEVICE)
@@ -73,6 +82,9 @@ class HeterogeneousTurboAgent:
         self.diversity_initialized = False
 
     def tell(self, x_new, y_new):
+        """
+        接收观测值并更新 TR 状态
+        """
         if not torch.is_tensor(x_new): x_new = torch.tensor(x_new, dtype=DTYPE, device=DEVICE)
         if not torch.is_tensor(y_new): y_new = torch.tensor(y_new, dtype=DTYPE, device=DEVICE)
         x_new = x_new.to(device=DEVICE, dtype=DTYPE)
@@ -81,16 +93,19 @@ class HeterogeneousTurboAgent:
         self.train_X = torch.cat([self.train_X, x_new], dim=0)
         self.train_Y = torch.cat([self.train_Y, y_new], dim=0)
 
-        # 同样，数据切分给 TR 更新状态 (Success/Failure 计数)
-        # 注意：这里我们让 TR 自己的 center 更新逻辑在 ask 里统一处理
+        # 🚀 [逻辑修复 2] 必须传入 x_sub，否则无法更新 TR 中心
         for i, tr in enumerate(self.trust_regions):
             start_idx = i * self.sub_batch_size
             end_idx = (i + 1) * self.sub_batch_size
+
             if y_new.shape[0] == self.total_batch_size:
+                # 正常 Batch：切片分配
                 y_sub = y_new[start_idx:end_idx]
-                self._update_trust_region(tr, y_sub, tr_index=i)
+                x_sub = x_new[start_idx:end_idx]  # <--- 获取对应的 X 切片
+                self._update_trust_region(tr, x_sub, y_sub, tr_index=i)  # <--- 传入 x_sub
             else:
-                self._update_trust_region(tr, y_new, tr_index=i)
+                # Warmup 或异常 Batch：全量更新共享
+                self._update_trust_region(tr, x_new, y_new, tr_index=i)
 
         self.train_iter += 1
         if self.train_X.shape[0] >= self.warmup_n:
@@ -113,13 +128,16 @@ class HeterogeneousTurboAgent:
 
         candidates = []
         for i, tr in enumerate(self.trust_regions):
+            # 🚀 [逻辑修复 3] 独立重启逻辑
+            # 如果 TR 被标记为重启，则单独执行 Global Kick (Sobol)，不影响另一个 TR
             if tr.restart_triggered:
                 print(f"    🚀 [TR-{i}] Restart Kick! Sampling global points.")
-                tr.restart_triggered = False
+                tr.restart_triggered = False  # 重置标志位
                 cand = self._get_sobol_samples(self.sub_batch_size)
                 candidates.append(cand)
                 continue
 
+            # 正常工作的 TR：使用 GP 建议
             # 使用 TR 自己锁定的中心 (或者全局最优兜底)
             center_to_use = tr.center if tr.center is not None else self._get_global_best()
 
@@ -127,12 +145,6 @@ class HeterogeneousTurboAgent:
             print(f"      🔸 [TR-{i}] L={tr.length:.4f} | Center Best Val={tr.best_value:.4f}")
 
             cand = self._propose_for_tr(tr, center_to_use)
-
-            # 简化策略：下一轮如果观测到更好的，更新 TR 自己的 center 逻辑
-            # 这里我们做一个简单的贪婪：如果全局有比 tr.best_value 更好的，
-            # 且该点距离当前 center 比较近（属于同一 Basin），则移动过去。
-            # 为简单起见，我们暂不移动 center，除非触发 Restart 或再次显式更新。
-
             candidates.append(cand)
 
         return torch.cat(candidates, dim=0)
@@ -143,7 +155,6 @@ class HeterogeneousTurboAgent:
 
     def _initialize_tr_centers_diversity(self):
         """核心：挑选两个 Loss 高且距离远的起始点"""
-        # 1. 拿到所有数据并排序
         Y_flat = self.train_Y.flatten()
         sorted_indices = torch.argsort(Y_flat, descending=True)  # 从大到小
 
@@ -161,7 +172,10 @@ class HeterogeneousTurboAgent:
         found = False
         min_dist_threshold = 0.2  # 归一化参数空间下的距离阈值
 
-        for idx in sorted_indices[1:]:  # 从第二名开始遍历
+        # 搜索范围限制在较好的那一半，避免选太差的点
+        search_limit = max(2, len(sorted_indices) // 2)
+
+        for idx in sorted_indices[1:search_limit]:  # 从第二名开始遍历
             candidate_center = self.train_X[idx]
             dist = torch.norm(candidate_center - center_0).item()
 
@@ -174,29 +188,27 @@ class HeterogeneousTurboAgent:
                 break
 
         if not found:
-            # 如果大家都很挤，实在找不到远的，就拿第二名
             idx_1 = sorted_indices[1]
             self.trust_regions[1].center = self.train_X[idx_1].clone()
             self.trust_regions[1].best_value = Y_flat[idx_1].item()
             print(f"       ⚠️ [TR-1] No distinct point found. Assigned Top-2 (Loss={Y_flat[idx_1].item():.4f})")
 
-    def _update_trust_region(self, tr, y_batch, tr_index):
-        current_batch_best = float(y_batch.max().item())
+    def _update_trust_region(self, tr, x_batch, y_batch, tr_index):
+        """
+        🚀 [Fix] 增加了 x_batch 参数，用于移动 TR 中心
+        """
+        current_batch_best_val = float(y_batch.max().item())
+        current_batch_best_idx = int(torch.argmax(y_batch).item())
 
         # 动态 Center 更新逻辑：
-        # 如果当前 batch 里最好的点比 TR 记录的最好点还好，
-        # 我们就认为应该把 TR 挪过去 (Follow the winner)
-        # 这里简化处理：只要 Loss 更好，就认定为 Success
-
-        if current_batch_best > tr.best_value + 1e-6:
+        if current_batch_best_val > tr.best_value + 1e-6:
             tr.success_counter += 1
             tr.failure_counter = 0
-            tr.best_value = max(tr.best_value, current_batch_best)
+            tr.best_value = max(tr.best_value, current_batch_best_val)
 
-            # 🚀 [关键] 如果发现更好的，更新 Center！
+            # 🚀 [关键修复] 如果发现更好的，更新 Center！
             # 这样 TR 就会跟着 Loss 变好的方向移动
-            # 注意：实际工程中需要 x_batch 来提取 center，这里简化为只更新 value
-            # 在下次 ask 时，tr.center 会因为 propose 而微调，或者你可以加上 x_batch 传入 tell
+            tr.center = x_batch[current_batch_best_idx].clone()
 
             if tr.success_counter >= tr.success_tolerance:
                 tr.length = min(tr.length * 2.0, tr.length_max)
@@ -210,12 +222,16 @@ class HeterogeneousTurboAgent:
 
         if tr.length < tr.length_min:
             print(f"    ⚠️ [TR-{tr_index}] Converged (L={tr.length:.4f}). Triggering Restart!")
+
+            # 重启时：重置参数
             tr.length = 0.8
             tr.failure_counter = 0
             tr.success_counter = 0
+
+            # 设置标志位，下一次 ask 时会执行 Global Kick (Sobol)
+            # 另一个没收敛的 TR 不受影响，继续跑 GP
             tr.restart_triggered = True
 
-    # ... (其余标准函数保持不变) ...
     def _get_sobol_samples(self, n_samples):
         return self.sobol.draw(n_samples).to(dtype=DTYPE, device=DEVICE)
 
@@ -244,7 +260,13 @@ class HeterogeneousTurboAgent:
         tr_lb = torch.clamp(center - weights * tr.length / 2.0, 0.0, 1.0)
         tr_ub = torch.clamp(center + weights * tr.length / 2.0, 0.0, 1.0)
 
-        acq = qLogExpectedImprovement(self.model, best_f=self.train_Y.max())
+        acq = qLogNoisyExpectedImprovement(
+            model=self.model,
+            X_baseline=self.train_X,
+            sampler=None,  # 让 BoTorch 自动管理采样
+            prune_baseline=True,  # 优化速度
+        )
+
         cand, _ = optimize_acqf(
             acq_function=acq,
             bounds=torch.stack([tr_lb, tr_ub]),

@@ -551,17 +551,17 @@ class SpiceDriver:
             # Id-Vd Gds    : 50.0 (膝盖形状最难修，给最大权重)
 
 
-            total_val = (10.0 * val_idvg_lin +
+            total_val = (30.0 * val_idvg_lin +
 
                          50.0 * val_idvg_gm +
 
-                         30.0 * val_idvd_lin +
+                         10.0 * val_idvd_lin +
 
-                         100.0 * val_idvd_gds)
+                         10.0 * val_idvd_gds)
 
             # 加上 Ion 锚点防止漂移 (可选，权重给小点)
 
-            total_val += 50 * val_loss_ion
+            total_val += 100 * val_loss_ion
 
             loss = float(np.sqrt(total_val) * 40.0)
 

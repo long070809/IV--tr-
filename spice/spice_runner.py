@@ -323,9 +323,9 @@ def parse_output(lis_path, mode='IV'):
         # ===== IV =====
         block_definitions = [
             ('1_ids_vds_vgs_vbs=0',    'VBS',  0.0,  'IdVd'),
-            ('2_ids_vds_vgs_vbs=-2',   'VBS', -2.0,  'IdVd'),
+            ('2_ids_vds_vgs_vbs=-1.8',   'VBS', -1.8,  'IdVd'),
             ('3_ids_vgs_vbs_vds=0.05', 'VDS',  0.05, 'IdVg'),
-            ('4_ids_vgs_vbs_vds=5',    'VDS',  5.0,  'IdVg')
+            ('4_ids_vgs_vbs_vds=1.8',    'VDS',  1.8,  'IdVg')
         ]
 
         content_lower = content.lower()

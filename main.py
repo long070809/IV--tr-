@@ -225,9 +225,24 @@ def main():
 
             # 🚀 [修改3] 设置 Warmup 轮数
             # 5轮 * 8核 = 40个样本。在前40个样本期间，Agent会忽略中心，全范围撒点
-            N_WARMUP_ROUNDS = 5
-            agent.warmup_n = BATCH_SIZE * N_WARMUP_ROUNDS
-            print(f"    🎲 [Config] Global Warmup (Sobol) for {N_WARMUP_ROUNDS} rounds.")
+            dim = len(active_names)
+            bounds_tensor = torch.zeros((2, dim), dtype=DTYPE, device=DEVICE)
+            bounds_tensor[1] = 1.0
+
+            agent = HeterogeneousTurboAgent(
+                bounds=bounds_tensor,
+                active_param_names=active_names,
+                n_trust_regions=2,
+                batch_size=BATCH_SIZE
+            )
+
+            # 🚀 [修正] 不要覆盖 agent.warmup_n！让 Agent 自己决定。
+            # N_WARMUP_ROUNDS = 5  <-- 删除
+            # agent.warmup_n = BATCH_SIZE * N_WARMUP_ROUNDS <-- 删除
+
+            # 如果你想看日志，从 Agent 里读出来算一下：
+            real_rounds = math.ceil(agent.warmup_n / BATCH_SIZE)
+            print(f"    🎲 [Config] Global Warmup (Sobol) for {real_rounds} rounds (Agent Decided).")
 
             sims_per_loop = BATCH_SIZE
             n_loops = max(1, math.ceil(max_iters / sims_per_loop))
