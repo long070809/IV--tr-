@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-#完成
 """
 [Spice Runner] 仿真核心执行模块（支持 IV 三网表拆分）
 - iv_task: 'idvg_low' / 'idvg_high' / 'idvd' / 'all'
@@ -44,7 +44,7 @@ def convert_hspice_number(val_str):
 def _patch_model_card(raw_content, params):
     """
     [核心逻辑] "精准手术刀"模式
-    1. 接收原始文件内容 (raw_content)
+    1. 接收原始文件内容 (raw_content)+
     2. 遍历 params 字典 (只包含当前需要修改的 active 参数 + 历史积累的最优参数)
     3. 在 raw_content 里找到对应的 "key=value"，原地替换数值
     4. 如果 raw_content 里找不到某个 key (说明是新加的)，则追加到 .model 行下方

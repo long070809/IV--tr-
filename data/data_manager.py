@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-#完成
 # data/data_manager.py
 
 from pathlib import Path

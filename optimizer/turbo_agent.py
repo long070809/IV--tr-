@@ -1,21 +1,28 @@
-# -*- coding: utf-8 -*-
-# optimizer/turbo_agent.py [Fixed Version: Warmup + TR Move + Independent Restart]
+# -*- coding: utf-8 -*-#完成
+# optimizer/turbo_agent.py [Fixed Version: Warmup + TR Move + Independent Restart + Strict float64]
 
 import math
 import time
 import torch
 import warnings
+import gpytorch
+
+# 🚀 [强制全局设置] 必须在代码执行，确保覆盖所有子模块默认值
+gpytorch.settings.cholesky_jitter._global_value = 1e-4
+gpytorch.settings.cholesky_max_tries._global_value = 20
+
 from dataclasses import dataclass
 
 from botorch.models import SingleTaskGP
 from botorch.models.transforms import Standardize
 from gpytorch.mlls import ExactMarginalLogLikelihood
 from botorch import fit_gpytorch_mll
-#from botorch.acquisition import qLogExpectedImprovement
 from botorch.acquisition import qLogNoisyExpectedImprovement
+from botorch.acquisition import qLogExpectedImprovement
 from botorch.optim import optimize_acqf
 from torch.quasirandom import SobolEngine
 from gpytorch.utils.errors import NotPSDError
+from botorch.acquisition import qUpperConfidenceBound
 
 from config.turbo_settings import DEVICE, DTYPE
 
@@ -52,7 +59,7 @@ class HeterogeneousTurboAgent:
             raise ValueError(
                 f"Batch size {self.total_batch_size} must be divisible by n_trust_regions {self.n_trust_regions}")
 
-        # 🚀 [逻辑修复 1] Warmup 策略
+        # [逻辑修复 1] Warmup 策略
         if self.dim <= 4:
             # 低维模式: 固定 24 个点 (约 3 轮)
             self.warmup_n = 24
@@ -81,6 +88,21 @@ class HeterogeneousTurboAgent:
 
         self.diversity_initialized = False
 
+        # 🚀 [新增] 用于控制只打印一次数据类型检查
+        self._dtype_verified = False
+
+    def _verify_dtypes(self, caller="Unknown"):
+        """🚀 [新增] 严格检查数据类型是否为 float64"""
+        if self.train_X.dtype != torch.float64 or self.train_Y.dtype != torch.float64:
+            print(f"    🚨 [FATAL DTYPE ERROR] in {caller}: Expected torch.float64!")
+            print(f"       -> train_X: {self.train_X.dtype}, train_Y: {self.train_Y.dtype}")
+            raise RuntimeError("Strict float64 enforcement failed. Check your tensor creations!")
+
+        if not self._dtype_verified:
+            print(
+                f"    🔬 [DTYPE VERIFIED] System is strictly operating in {self.train_X.dtype} mode! (Checked at {caller})")
+            self._dtype_verified = True
+
     def tell(self, x_new, y_new):
         """
         接收观测值并更新 TR 状态
@@ -93,7 +115,10 @@ class HeterogeneousTurboAgent:
         self.train_X = torch.cat([self.train_X, x_new], dim=0)
         self.train_Y = torch.cat([self.train_Y, y_new], dim=0)
 
-        # 🚀 [逻辑修复 2] 必须传入 x_sub，否则无法更新 TR 中心
+        # 🚀 [新增] 每次收到新数据合并后，立刻进行严格的类型安检
+        self._verify_dtypes("tell")
+
+        # [逻辑修复 2] 必须传入 x_sub，否则无法更新 TR 中心
         for i, tr in enumerate(self.trust_regions):
             start_idx = i * self.sub_batch_size
             end_idx = (i + 1) * self.sub_batch_size
@@ -128,8 +153,7 @@ class HeterogeneousTurboAgent:
 
         candidates = []
         for i, tr in enumerate(self.trust_regions):
-            # 🚀 [逻辑修复 3] 独立重启逻辑
-            # 如果 TR 被标记为重启，则单独执行 Global Kick (Sobol)，不影响另一个 TR
+            # [逻辑修复 3] 独立重启逻辑
             if tr.restart_triggered:
                 print(f"    🚀 [TR-{i}] Restart Kick! Sampling global points.")
                 tr.restart_triggered = False  # 重置标志位
@@ -138,7 +162,6 @@ class HeterogeneousTurboAgent:
                 continue
 
             # 正常工作的 TR：使用 GP 建议
-            # 使用 TR 自己锁定的中心 (或者全局最优兜底)
             center_to_use = tr.center if tr.center is not None else self._get_global_best()
 
             # 日志
@@ -195,7 +218,7 @@ class HeterogeneousTurboAgent:
 
     def _update_trust_region(self, tr, x_batch, y_batch, tr_index):
         """
-        🚀 [Fix] 增加了 x_batch 参数，用于移动 TR 中心
+        [Fix] 增加了 x_batch 参数，用于移动 TR 中心
         """
         current_batch_best_val = float(y_batch.max().item())
         current_batch_best_idx = int(torch.argmax(y_batch).item())
@@ -206,8 +229,7 @@ class HeterogeneousTurboAgent:
             tr.failure_counter = 0
             tr.best_value = max(tr.best_value, current_batch_best_val)
 
-            # 🚀 [关键修复] 如果发现更好的，更新 Center！
-            # 这样 TR 就会跟着 Loss 变好的方向移动
+            # [关键修复] 如果发现更好的，更新 Center！
             tr.center = x_batch[current_batch_best_idx].clone()
 
             if tr.success_counter >= tr.success_tolerance:
@@ -228,8 +250,8 @@ class HeterogeneousTurboAgent:
             tr.failure_counter = 0
             tr.success_counter = 0
 
-            # 设置标志位，下一次 ask 时会执行 Global Kick (Sobol)
-            # 另一个没收敛的 TR 不受影响，继续跑 GP
+            # 彻底的硬重启
+            tr.best_value = -float("inf")
             tr.restart_triggered = True
 
     def _get_sobol_samples(self, n_samples):
@@ -237,7 +259,10 @@ class HeterogeneousTurboAgent:
 
     def _fit_gp_model(self):
         outcome_tf = Standardize(m=1)
-        self.model = SingleTaskGP(self.train_X, self.train_Y, outcome_transform=outcome_tf).to(DEVICE, DTYPE)
+        # 🚀 [修改] 这里是关键！必须强制 GP 模型也使用 DTYPE (float64)
+        self.model = SingleTaskGP(self.train_X, self.train_Y, outcome_transform=outcome_tf).to(device=DEVICE,
+                                                                                               dtype=DTYPE)
+
         mll = ExactMarginalLogLikelihood(self.model.likelihood, self.model)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
@@ -250,21 +275,17 @@ class HeterogeneousTurboAgent:
 
     def _propose_for_tr(self, tr, center):
         n_cands = tr.batch_size
-        try:
-            ls = self.model.covar_module.base_kernel.lengthscale.detach().view(-1)
-            weights = 1.0 / (ls + 1e-6)
-            weights = weights / weights.mean()
-        except:
-            weights = torch.ones(self.dim, device=DEVICE, dtype=DTYPE)
+
+        # 为了稳定，强制把 ARD 替换成了全 1 权重
+        weights = torch.ones(self.dim, device=DEVICE, dtype=DTYPE)
 
         tr_lb = torch.clamp(center - weights * tr.length / 2.0, 0.0, 1.0)
         tr_ub = torch.clamp(center + weights * tr.length / 2.0, 0.0, 1.0)
 
-        acq = qLogNoisyExpectedImprovement(
+        acq = qUpperConfidenceBound(
             model=self.model,
-            X_baseline=self.train_X,
-            sampler=None,  # 让 BoTorch 自动管理采样
-            prune_baseline=True,  # 优化速度
+            beta=0.5,  # 🌟 关键参数：0.1 代表极其贪婪，优先相信均值去寻找 Loss 最低点
+            sampler=None,
         )
 
         cand, _ = optimize_acqf(
@@ -274,5 +295,6 @@ class HeterogeneousTurboAgent:
             num_restarts=10,
             raw_samples=512,
             options={"maxiter": 100},
+
         )
         return cand

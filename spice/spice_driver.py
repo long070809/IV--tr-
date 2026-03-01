@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-#完成
 import numpy as np
 import pandas as pd
 from pathlib import Path
@@ -553,17 +553,13 @@ class SpiceDriver:
 
             total_val = (30.0 * val_idvg_lin +
 
-                         50.0 * val_idvg_gm +
-
-                         10.0 * val_idvd_lin +
-
-                         10.0 * val_idvd_gds)
+                         50.0 * val_idvg_gm )
 
             # 加上 Ion 锚点防止漂移 (可选，权重给小点)
 
-            total_val += 100 * val_loss_ion
+            total_val += 200 * val_loss_ion
 
-            loss = float(np.sqrt(total_val) * 40.0)
+            loss = float(np.sqrt(total_val) * 10)
 
         return loss, rms, align_ratio, merged
 

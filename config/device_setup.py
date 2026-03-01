@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-#完成
 """
 [Device Setup] 器件物理参数配置 (模块化提取版)
 基于 PPT 提取流程和 .l 文件标称值自动生成。
@@ -69,7 +69,7 @@ PARAM_MODULES = {
 
         #"rdsw": (0, 2000.0),  # Nom: 1646.0 (注意你之前的800
         #"prwg": (0,1),
-        "lint": (10e-9,8e-8),
+        "lint": (-1e-8,8e-8),
         "lu0":   (1e-4, 2e-3),
         "lua":   (1e-11,9e-11),
         "lub":   (6e-19,3e-19),
@@ -109,7 +109,7 @@ DEVICE_TYPE = "nmos"
 # ================= 4. 几何尺寸定义 =================
 GEOMETRIES = {
     "long": {"W": 5e-6, "L": 20e-6, "weight": 2},
-    "short": {"W": 5e-6, "L": 0.18e-6, "weight": 1.5},
+    "short": {"W": 5e-6, "L": 0.18e-6, "weight": 3},
     "narrow": {"W": 0.22e-6, "L": 20e-6, "weight": 1.0},
     "small": {"W": 0.22e-6, "L": 0.6e-6, "weight": 1.0},
     "cv_macro": {"W": 1000e-6, "L": 10e-6, "nf": 100, "weight": 2}
@@ -123,7 +123,7 @@ MEAS_FILES = {
     "small": "die1_mn50_data_w_0p22_L_0p6_t_25p0.mea",
     "cv_macro": "MX_mn5_cgg_T25_die1.mea"
 }
-
+#    "short": "5-p18data.mea",    "long": "5-20data.mea",
 
 """
 EXTRACTION_STAGES_CV = [
@@ -215,24 +215,26 @@ EXTRACTION_STAGES_IV_SHORT = [
         "trust_region_scale": 0.1
         #"shape_weight_scale": 10.0
     },
+
+
     {
         "name": "Stage_2_Short_Global_Polish",
         "description": "短沟道参数全局微调",
         # 激活所有短沟道相关参数
         "active_params": [
-               "lu0","lint",  "lub", "dsub", "eta0", "etab", "vsat", "lags", "la0", "drout", "rdsw", "pclm" #"lpe0", "lpeb", "cdsc","lua", "luc"
+               "lu0","lint",  "lub", "vsat", "lags", "la0", #"drout", #"rdsw", #"pclm" #"lpe0", "lpeb", "cdsc","lua", "luc"，, "dsub", "eta0", "etab"
         ],
         "target_curves": ["all"],
         "target_geometry": "short",
         "loss_mode": "weighted",
-        "max_iters": 240,
+        "max_iters": 400,
         "trust_region_scale": 0.1
     },
 
 ]
 PIPELINES = {
     #"cv": EXTRACTION_STAGES_CV,
-    #"iv_long": EXTRACTION_STAGES_IV_LONG,
+    "iv_long": EXTRACTION_STAGES_IV_LONG,
     "iv_short": EXTRACTION_STAGES_IV_SHORT  # 新增
 
 }
