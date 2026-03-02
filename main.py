@@ -167,7 +167,7 @@ def main():
         # 这里我保持它不做额外操作，正如你要求的
 
     # ⬇️ 流水线顺序
-    extraction_sequence = ['iv_long', 'iv_short']
+    extraction_sequence = ['cv','iv_long', 'iv_short']
     # extraction_sequence = ['iv_short']
 
     for pipeline_key in extraction_sequence:

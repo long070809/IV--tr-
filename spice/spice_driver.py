@@ -553,7 +553,7 @@ class SpiceDriver:
 
             total_val = (30.0 * val_idvg_lin +
 
-                         50.0 * val_idvg_gm )
+                         100* val_idvg_gm )
 
             # 加上 Ion 锚点防止漂移 (可选，权重给小点)
 
@@ -563,9 +563,67 @@ class SpiceDriver:
 
         return loss, rms, align_ratio, merged
 
-    # -------------------------
-    # ✅ Modified: run_stage
-    # -------------------------
+    def _align_and_score_cv(self, sim_df, meas_df, round_ndigits=2):
+        if sim_df is None or sim_df.empty or meas_df is None or meas_df.empty:
+            return 1e6, 100.0, 0.0, pd.DataFrame()
+
+        sim = sim_df.copy()
+        meas = meas_df.copy()
+
+        # 对齐列名
+        for c in ["VGS", "CGG"]:
+            if c not in sim.columns: sim[c] = 0.0
+            if c not in meas.columns: meas[c] = 0.0
+
+        # CV 通常是 -5.5 到 5.5，步长 0.1 或 0.05，保留 2 位小数对齐即可
+        sim["VGS"] = sim["VGS"].astype(float).round(round_ndigits)
+        meas["VGS"] = meas["VGS"].astype(float).round(round_ndigits)
+
+        sim = sim.rename(columns={"CGG": "CGG_SIM"})
+        meas = meas.rename(columns={"CGG": "CGG_MEAS"})
+
+        # 根据 VGS 融合数据
+        merged = pd.merge(meas, sim, on="VGS", how="inner")
+        align_ratio = float(len(merged) / max(len(meas), 1))
+
+        if merged.empty:
+            return 1e6, 100.0, 0.0, merged
+
+        y_meas = np.abs(merged["CGG_MEAS"].astype(float).values)
+        y_sim = np.abs(merged["CGG_SIM"].astype(float).values)
+
+        # --- 1. 计算数值相对误差 (Value Error) ---
+        # 防止分母为 0，设置基底为最大电容的 1%
+        max_cgg = np.max(y_meas)
+        denom = np.maximum(y_meas, max_cgg * 0.01)
+
+        rel_err = ((y_sim - y_meas) / denom) ** 2
+        loss_val = np.mean(rel_err)
+
+        # --- 2. 计算斜率误差 (Shape Error) ---
+        # CV的斜率在耗尽区过渡时极为关键 (约束 Vth 和 Ndep)
+        grad_m = np.gradient(y_meas, merged["VGS"].values)
+        grad_s = np.gradient(y_sim, merged["VGS"].values)
+
+        max_grad_m = np.max(np.abs(grad_m))
+        grad_denom = np.maximum(np.abs(grad_m), max_grad_m * 0.05)
+
+        grad_err = np.mean(((grad_s - grad_m) / grad_denom) ** 2)
+
+        # --- 3. 汇总 Loss ---
+        # 70% 权重给电容绝对值 (Toxe), 30% 权重给曲线形状 (Ndep, Ngate)
+        total_loss = loss_val + 0.3 * grad_err
+
+        # 放大数值，以便与 IV 的 Loss 数量级对齐，利于 TuRBO 优化
+        loss = float(np.sqrt(total_loss) * 100.0)
+        rms = float(np.sqrt(loss_val) * 100.0)
+        rms = min(rms, 100.0)
+
+        return loss, rms, align_ratio, merged
+
+        # -------------------------
+        # ✅ Modified: run_stage (完美兼容 CV + IV 的终极版)
+        # -------------------------
     def run_stage(self, sim_params_dict, stage, debug_align=False):
         """
         sim_params_dict: Physical params dict (passed from main program)
@@ -578,8 +636,6 @@ class SpiceDriver:
                 "run_stage now only accepts dict form physical parameters (key=param_name, val=physical_value)")
 
         # 🚀 [CRITICAL FIX]
-        # Only clamp what is passed in. Do NOT merge with global defaults here!
-        # This ensures sim_params_dict (which contains Long Channel + Active Short Channel) is preserved.
         params = self._clamp_params_dict(sim_params_dict)
 
         stage_name = stage.get("name", "Stage")
@@ -587,14 +643,11 @@ class SpiceDriver:
         loss_mode = stage.get("loss_mode", "weighted")
         shape_weight_scale = stage.get("shape_weight_scale", 1.0)
 
-        # 2) Select Geometry (Default long; add geo_keys in stage for short/narrow/small later)
+        # 2) Select Geometry
         target_geo = stage.get("target_geometry", None)
-
         if target_geo:
-            # If short is specified, only run short
             geo_keys = [target_geo]
         else:
-            # Compatible with old logic: look at geo_keys list, or default to long
             geo_keys = stage.get("geo_keys", ["long"])
 
         # Fallback check
@@ -602,9 +655,17 @@ class SpiceDriver:
             print(f"⚠️ Warning: Geometry {geo_keys} not found. Falling back to 'long'.")
             geo_keys = ["long"]
 
+        # ========================================================
+        # 🚀 [新增] 识别当前是否为 CV 阶段
+        # ========================================================
+        is_cv = ("cv" in stage_name.lower() or "cgg" in target_curves or target_geo == "cv_macro")
+
         # 3) Parse curves to run
         curves = []
-        if "all" in target_curves:
+        if is_cv:
+            # CV 阶段强制设置目标曲线为 cgg
+            curves = ["cgg"]
+        elif "all" in target_curves:
             curves = ["idvg_low", "idvg_high", "idvd"]
         else:
             for c in target_curves:
@@ -616,11 +677,13 @@ class SpiceDriver:
                 elif "idvd" in s:
                     curves.append("idvd")
         curves = list(dict.fromkeys(curves))  # Deduplicate keep order
-        if not curves:
-            curves = ["idvg_low"]
 
-        # 4) Ensure measurement splits exist
-        if not hasattr(self.dm, "iv12") or not isinstance(self.dm.iv12, dict) or len(self.dm.iv12) == 0:
+        if not curves:
+            curves = ["cgg"] if is_cv else ["idvg_low"]
+
+        # 4) Ensure measurement splits exist (仅针对 IV)
+        if not is_cv and (
+                not hasattr(self.dm, "iv12") or not isinstance(self.dm.iv12, dict) or len(self.dm.iv12) == 0):
             if hasattr(self.dm, "build_iv_splits_12"):
                 self.dm.build_iv_splits_12(export_csv=False)
             else:
@@ -631,7 +694,7 @@ class SpiceDriver:
         loss_list = []
         rms_list = []
 
-        # 5) Run HSpice per Geometry per Curve (Netlist Triad)
+        # 5) Run HSpice per Geometry per Curve
         for geo in geo_keys:
             if geo not in GEOMETRIES:
                 continue
@@ -642,23 +705,39 @@ class SpiceDriver:
             current_L = geo_cfg.get('L', 1e-6)
 
             for curve in curves:
-                meas_key = f"{curve}_{geo}"
-                meas_df = self.dm.iv12.get(meas_key)
 
-                # Skip if no measurement curve exists
-                if meas_df is None or meas_df.empty:
-                    # Penalty for missing data? Or just skip. Usually skip.
-                    # breakdown[f"{meas_key}"] = {"loss": 1e6, "rms": 100.0, "align": 0.0, "pts": 0}
-                    continue
+                # ========================================================
+                # 🚀 [分支] CV 提取逻辑
+                # ========================================================
+                if is_cv:
+                    meas_df = self.dm.get_data(geo)  # CV 数据直接从全量数据拿
+                    if meas_df is None or meas_df.empty:
+                        continue
 
-                # ✅ Critical: Pass the clean 'params' dictionary directly
-                # run_simulation MUST use the values in 'params' to write the .model card
-                sim_df = run_simulation(params, geo_cfg, mode="IV", iv_task=curve)
+                    sim_df = run_simulation(params, geo_cfg, mode="CV", iv_task="cgg")
+                    loss, rms, align_ratio, merged = self._align_and_score_cv(sim_df, meas_df)
+                    meas_key = f"cgg_{geo}"
 
-                loss, rms, align_ratio, merged = self._align_and_score_iv(
-                    sim_df, meas_df, loss_mode=loss_mode, round_ndigits=3, W=current_W, L=current_L,
-                    shape_scale=shape_weight_scale
-                )
+                # ========================================================
+                # 🍎 [分支] IV 提取逻辑 (完全保留你的原版代码！)
+                # ========================================================
+                else:
+                    meas_key = f"{curve}_{geo}"
+                    meas_df = self.dm.iv12.get(meas_key)
+
+                    # Skip if no measurement curve exists
+                    if meas_df is None or meas_df.empty:
+                        continue
+
+                    # run_simulation MUST use the values in 'params' to write the .model card
+                    sim_df = run_simulation(params, geo_cfg, mode="IV", iv_task=curve)
+
+                    loss, rms, align_ratio, merged = self._align_and_score_iv(
+                        sim_df, meas_df, loss_mode=loss_mode, round_ndigits=3, W=current_W, L=current_L,
+                        shape_scale=shape_weight_scale
+                    )
+
+                # --- 下面是 IV 和 CV 共用的后续处理（权重、导出等） ---
 
                 # Weighting (by geometry weight)
                 w = float(GEOMETRIES[geo].get("weight", 1.0))
@@ -673,7 +752,7 @@ class SpiceDriver:
                     "pts": int(len(merged))
                 }
 
-                # Debug export
+                # Debug export (你写的最棒的调试功能，完美保留！)
                 if debug_align:
                     tag = f"{stage_name}_{meas_key}".replace("/", "_").replace("\\", "_")
                     try:

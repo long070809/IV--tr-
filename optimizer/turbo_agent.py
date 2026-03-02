@@ -31,7 +31,7 @@ from config.turbo_settings import DEVICE, DTYPE
 class TurboState:
     dim: int
     batch_size: int
-    length: float = 0.8
+    length: float = 1.6
     length_min: float = 0.2
     length_max: float = 1.6
     failure_counter: int = 0
@@ -177,44 +177,74 @@ class HeterogeneousTurboAgent:
         return self.train_X[best_idx].detach()
 
     def _initialize_tr_centers_diversity(self):
-        """核心：挑选两个 Loss 高且距离远的起始点"""
+        """🚀 [算法核心]: 冠军定锚的多盆地空间聚类 (Champion-Anchored Spatial Clustering)"""
+        from sklearn.cluster import KMeans
+        import numpy as np
+
         Y_flat = self.train_Y.flatten()
         sorted_indices = torch.argsort(Y_flat, descending=True)  # 从大到小
 
-        # TR-0 拿冠军 (Top-1)
+        # ==========================================
+        # 1. 👑 强制定锚：TR-0 永远占据全局最高点 (Champion)
+        # ==========================================
         idx_0 = sorted_indices[0]
-        center_0 = self.train_X[idx_0].clone()
-        val_0 = Y_flat[idx_0].item()
+        self.trust_regions[0].center = self.train_X[idx_0].clone()
+        self.trust_regions[0].best_value = Y_flat[idx_0].item()
+        print(f"       👑 [TR-0] Anchored to Global Champion (Loss={Y_flat[idx_0].item():.4f})")
 
-        self.trust_regions[0].center = center_0
-        self.trust_regions[0].best_value = val_0
+        if self.n_trust_regions <= 1:
+            return
 
-        print(f"       👑 [TR-0] Assigned Top-1 Best (Loss={val_0:.4f})")
+        # ==========================================
+        # 2. 截取前 50% 的潜力点进行聚类 (抛弃物理违规的烂点)
+        # ==========================================
+        top_k_num = max(self.n_trust_regions * 2, len(sorted_indices) // 2)
+        top_indices = sorted_indices[:top_k_num]
 
-        # TR-1 拿“远的”亚军
-        found = False
-        min_dist_threshold = 0.2  # 归一化参数空间下的距离阈值
+        top_X = self.train_X[top_indices].cpu().numpy()
+        top_Y = Y_flat[top_indices]
 
-        # 搜索范围限制在较好的那一半，避免选太差的点
-        search_limit = max(2, len(sorted_indices) // 2)
+        # 3. K-Means 按空间距离划分盆地
+        kmeans = KMeans(n_clusters=self.n_trust_regions, random_state=self.seed, n_init=10)
+        labels = kmeans.fit_predict(top_X)
 
-        for idx in sorted_indices[1:search_limit]:  # 从第二名开始遍历
-            candidate_center = self.train_X[idx]
-            dist = torch.norm(candidate_center - center_0).item()
+        # ==========================================
+        # 4. 🥈 异地寻王：让其他 TR 去不同的盆地找“山大王”
+        # ==========================================
+        # 全局第一名在 top_X 里的索引就是 0，看看它被分到了哪个簇
+        champion_cluster_id = labels[0]
 
-            if dist > min_dist_threshold:
-                # 找到了一个足够远的好点
-                self.trust_regions[1].center = candidate_center.clone()
-                self.trust_regions[1].best_value = Y_flat[idx].item()
-                print(f"       🥈 [TR-1] Assigned Distinct Best (Loss={Y_flat[idx].item():.4f}, Dist={dist:.2f})")
-                found = True
-                break
+        assigned_trs = 1
+        for cluster_id in range(self.n_trust_regions):
+            if cluster_id == champion_cluster_id:
+                continue  # 这个簇已经被 TR-0 的冠军占领了，跳过
 
-        if not found:
-            idx_1 = sorted_indices[1]
-            self.trust_regions[1].center = self.train_X[idx_1].clone()
-            self.trust_regions[1].best_value = Y_flat[idx_1].item()
-            print(f"       ⚠️ [TR-1] No distinct point found. Assigned Top-2 (Loss={Y_flat[idx_1].item():.4f})")
+            # 找出属于其他簇的所有点
+            cluster_mask = (labels == cluster_id)
+            if not np.any(cluster_mask):
+                continue
+
+            # 在这个新盆地里，找出 Y 最大的点
+            cluster_Y = top_Y[cluster_mask]
+            best_idx_in_cluster = torch.argmax(cluster_Y).item()
+
+            # 映射回全局索引
+            global_best_idx = top_indices[np.where(cluster_mask)[0][best_idx_in_cluster]]
+
+            self.trust_regions[assigned_trs].center = self.train_X[global_best_idx].clone()
+            self.trust_regions[assigned_trs].best_value = Y_flat[global_best_idx].item()
+
+            print(
+                f"       🥈 [TR-{assigned_trs}] Assigned Local Best from Distant Basin (Loss={Y_flat[global_best_idx].item():.4f})")
+            assigned_trs += 1
+
+        # 5. 兜底防护：万一聚类簇为空（极小概率），按顺序补齐
+        while assigned_trs < self.n_trust_regions:
+            idx = sorted_indices[assigned_trs]
+            self.trust_regions[assigned_trs].center = self.train_X[idx].clone()
+            self.trust_regions[assigned_trs].best_value = Y_flat[idx].item()
+            print(f"       ⚠️ [TR-{assigned_trs}] Fallback to Rank-{assigned_trs + 1} (Loss={Y_flat[idx].item():.4f})")
+            assigned_trs += 1
 
     def _update_trust_region(self, tr, x_batch, y_batch, tr_index):
         """

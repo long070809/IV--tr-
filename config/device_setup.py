@@ -20,6 +20,25 @@ PARAM_MODULES = {
     # Module 2: Long Channel Base (基准参数 P0)
     # 中心值严格取自 mn5all.l
     # =====================================================
+    "cv":{
+
+        'moin': (3.5, 6.5),  # Nom: 5.0
+        'acde': (0.28, 0.55),  # Nom: 0.41
+        'noff': (1.2, 2.4),  # Nom: 1.83
+        'voffcv': (-0.1, -0.04),  # Nom: -0.073
+        # 工艺参数允许微调
+        'toxe': (1.3e-8, 1.7e-8),  # Nom: 1.48e-8 (from param toxn_n5) [cite: 765, 769]
+        'ndep': (8.0e16, 1.2e17),  # Nom: 1.0e17 [cite: 769]
+        'ngate': (0.8e20, 1.2e20),  # Nom: 1.0e20 [cite: 769]
+        'vth0': (0.3, 0.8),  # Nom: 0.752
+
+
+    },
+
+
+
+
+
     "long": {
         # --- Threshold Voltage [cite: 773-774] ---
         "vth0":    (0.3, 0.8),       # Nom: 0.752
@@ -66,14 +85,14 @@ PARAM_MODULES = {
         "lpe0":    (8.0e-8, 1.5e-7),   # Nom: 1.01e-7 [cite: 775]
         "lpeb":    (8.0e-8, 1.5e-6),
         "cdsc":    (0.1e-4, 2.1e-4),   # Nom: 1646.0 (注意你之前的800太低了)
-
+        "lnfactor":  (0.01,0.1),
         #"rdsw": (0, 2000.0),  # Nom: 1646.0 (注意你之前的800
         #"prwg": (0,1),
         "lint": (-1e-8,8e-8),
-        "lu0":   (1e-4, 2e-3),
-        "lua":   (1e-11,9e-11),
-        "lub":   (6e-19,3e-19),
-        "luc":  (1e-11,5e-10),
+        "lu0":   (0.001, 0.1),
+        "lua":   (0,1e-9),
+        "lub":   (0,3e-17),
+        "luc":  (0,3e-11),
 
         "dsub":     (0.1,0.8),
         "eta0":     (0.05,0.1),
@@ -125,20 +144,20 @@ MEAS_FILES = {
 }
 #    "short": "5-p18data.mea",    "long": "5-20data.mea",
 
-"""
+
 EXTRACTION_STAGES_CV = [
     {
-        "name": "Stage_CV_Main",
-        "description": "提取氧化层厚度和掺杂浓度",
-        # 这里的参数列表直接从 PARAM_MODULES 取，避免手写出错
-        "active_params": list(PARAM_MODULES["cv_macro"].keys()),
-        "target_curves": ["cgg", "cgd", "cgs"], # 假设你的 driver 能识别这些 key
-        "loss_mode": "linear",
-        "max_iters": 60, # CV 比较平滑，60次足够
-        "trust_region_scale": 0.2 # CV 比较简单，可以胆子大一点
+        "name": "Stage_1_CV_Extract",
+        "description": "提取氧化层厚度和多晶硅耗尽参数",
+        "active_params": list(PARAM_MODULES["cv"].keys()), # 自动加载 'moin', 'toxe', 'vth0' 等
+        "target_curves": ["cgg"],
+        "target_geometry": "cv_macro",
+        "loss_mode": "cv_rmse",
+        "max_iters": 240,         # CV 曲线比较平滑，80 次通常足够
+        "trust_region_scale": 0.2
     }
 ]
-"""
+
 # --- 任务 2: IV 长沟道提取流水线 (你之前的 EXTRACTION_STAGES) ---
 # 目标: 确定 Vth, Mobility, Vsat
 EXTRACTION_STAGES_IV_LONG = [
@@ -206,7 +225,7 @@ EXTRACTION_STAGES_IV_SHORT = [
         # dvt0, dvt1: 控制 Vth 随 L 减小的幅度 (Roll-off)
         # lvth0: Vth 的长度反比修正项
         "active_params": [
-              "dvt1","lpe0","lu0", #""lpeb","dvt0",
+              "dvt1","lpe0","lnfactor", #""lpeb","dvt0",
         ],
         "target_curves": ["idvg_low"], # 重点看亚阈值区和平移
         "target_geometry": "short",    # ⚠️ 必须切换到短沟道器件 (L=0.6u)
@@ -222,7 +241,7 @@ EXTRACTION_STAGES_IV_SHORT = [
         "description": "短沟道参数全局微调",
         # 激活所有短沟道相关参数
         "active_params": [
-               "lu0","lint",  "lub", "vsat", "lags", "la0", #"drout", #"rdsw", #"pclm" #"lpe0", "lpeb", "cdsc","lua", "luc"，, "dsub", "eta0", "etab"
+               "lu0","lint",  "lub", "vsat", "lags", "la0", "lua", "luc"#"drout", #"rdsw", #"pclm" #"lpe0", "lpeb", "cdsc","lua", "luc"，, "dsub", "eta0", "etab"
         ],
         "target_curves": ["all"],
         "target_geometry": "short",
@@ -233,8 +252,8 @@ EXTRACTION_STAGES_IV_SHORT = [
 
 ]
 PIPELINES = {
-    #"cv": EXTRACTION_STAGES_CV,
-    "iv_long": EXTRACTION_STAGES_IV_LONG,
+    "cv": EXTRACTION_STAGES_CV,
+    #"iv_long": EXTRACTION_STAGES_IV_LONG,
     "iv_short": EXTRACTION_STAGES_IV_SHORT  # 新增
 
 }
