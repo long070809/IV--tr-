@@ -107,10 +107,11 @@ def generate_netlist(model_path, sim_config, mode='IV', iv_task='all'):
       - 'idvg_high' : 转移特性（VDS=5）
       - 'all'       : 你原来的四块全都跑（保留兼容）
     """
-    w_val = sim_config.get('W', 10e-6)
+    w_val = sim_config.get('W', 100e-6)
     l_val = sim_config.get('L', 10e-6)
     temp_val = sim_config.get('TEMP', 25.0)
     nf_val = sim_config.get('nf', 1)
+    m_val = sim_config.get('m', 10)
     model_name = 'nmos'
 
     w_finger = w_val  # 你原本这么用，我不强行改
@@ -126,14 +127,15 @@ def generate_netlist(model_path, sim_config, mode='IV', iv_task='all'):
 .param W_dev = {w_finger}
 .param L_dev = {l_val}
 .param NF_dev = {nf_val}
+.param M_dev = {m_val}
 
-M1 d g s b {model_name} W=W_dev L=L_dev NF=NF_dev
+M1 d g s b {model_name} W=W_dev L=L_dev NF=NF_dev M=M_dev
 Vd d 0 0
 Vs s 0 0
 Vb b 0 0
-Vg g 0 -5.5
+Vg g 0 -1.98
 
-.dc Vg -5.5 5.5 0.1
+.dc Vg -1.98 1.98 0.03
 .probe dc Cgg_wave=lx18(m1)
 .print dc Cgg_text=lx18(m1)
 .end

@@ -23,12 +23,12 @@ PARAM_MODULES = {
     "cv":{
 
         'moin': (3.5, 6.5),  # Nom: 5.0
-        'acde': (0.28, 0.55),  # Nom: 0.41
+        'acde': (0, 0.55),  # Nom: 0.41
         'noff': (1.2, 2.4),  # Nom: 1.83
         'voffcv': (-0.1, -0.04),  # Nom: -0.073
         # 工艺参数允许微调
-        'toxe': (1.3e-8, 1.7e-8),  # Nom: 1.48e-8 (from param toxn_n5) [cite: 765, 769]
-        'ndep': (8.0e16, 1.2e17),  # Nom: 1.0e17 [cite: 769]
+        'toxe': (3e-9, 5e-9),  # Nom: 1.48e-8 (from param toxn_n5) [cite: 765, 769]
+        'ndep': (0.5e16, 1.2e17),  # Nom: 1.0e17 [cite: 769]
         'ngate': (0.8e20, 1.2e20),  # Nom: 1.0e20 [cite: 769]
         'vth0': (0.3, 0.8),  # Nom: 0.752
 
@@ -131,7 +131,7 @@ GEOMETRIES = {
     "short": {"W": 5e-6, "L": 0.18e-6, "weight": 3},
     "narrow": {"W": 0.22e-6, "L": 20e-6, "weight": 1.0},
     "small": {"W": 0.22e-6, "L": 0.6e-6, "weight": 1.0},
-    "cv_macro": {"W": 1000e-6, "L": 10e-6, "nf": 100, "weight": 2}
+    "cv_macro": {"W": 1000e-6, "L": 1e-6, "nf": 100, "m": 1,"weight": 2}
 }
 
 # ================= 5. 测量文件路径 =================
@@ -253,7 +253,7 @@ EXTRACTION_STAGES_IV_SHORT = [
 ]
 PIPELINES = {
     "cv": EXTRACTION_STAGES_CV,
-    #"iv_long": EXTRACTION_STAGES_IV_LONG,
+    "iv_long": EXTRACTION_STAGES_IV_LONG,
     "iv_short": EXTRACTION_STAGES_IV_SHORT  # 新增
 
 }

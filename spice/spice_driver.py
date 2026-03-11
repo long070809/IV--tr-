@@ -36,11 +36,13 @@ class SpiceDriver:
     # -------------------------
     # Basics: Parameter Clamping
     # -------------------------
-    def _clamp_params_dict(self, params_dict):
+    def _clamp_params_dict(self, params_dict, dynamic_bounds=None):
         out = dict(params_dict)
+        # 🚀 [边界扩展配合] 如果传入了动态边界，就用动态边界截断，否则用默认边界
+        bounds_to_use = dynamic_bounds if dynamic_bounds else PARAM_BOUNDS_DICT
         for k, v in list(out.items()):
-            if k in PARAM_BOUNDS_DICT:
-                lo, hi = PARAM_BOUNDS_DICT[k]
+            if k in bounds_to_use:
+                lo, hi = bounds_to_use[k]
                 out[k] = float(np.clip(v, lo, hi))
         return out
 
@@ -624,10 +626,12 @@ class SpiceDriver:
         # -------------------------
         # ✅ Modified: run_stage (完美兼容 CV + IV 的终极版)
         # -------------------------
-    def run_stage(self, sim_params_dict, stage, debug_align=False):
+        # -------------------------
+    def run_stage(self, sim_params_dict, stage, dynamic_bounds=None, debug_align=False):
         """
         sim_params_dict: Physical params dict (passed from main program)
         stage: stage_cfg from device_setup (contains active_params/target_curves/loss_mode)
+        dynamic_bounds: 🚀 [新增] 动态自适应扩展的边界
         debug_align: True to output alignment csv (you requested main must check alignment)
         """
         # 1) Parameter Clamping
@@ -635,8 +639,8 @@ class SpiceDriver:
             raise TypeError(
                 "run_stage now only accepts dict form physical parameters (key=param_name, val=physical_value)")
 
-        # 🚀 [CRITICAL FIX]
-        params = self._clamp_params_dict(sim_params_dict)
+        # 🚀 [微调] 将 dynamic_bounds 传给截断函数
+        params = self._clamp_params_dict(sim_params_dict, dynamic_bounds)
 
         stage_name = stage.get("name", "Stage")
         target_curves = stage.get("target_curves", ["all"])
@@ -656,7 +660,7 @@ class SpiceDriver:
             geo_keys = ["long"]
 
         # ========================================================
-        # 🚀 [新增] 识别当前是否为 CV 阶段
+        # 识别当前是否为 CV 阶段
         # ========================================================
         is_cv = ("cv" in stage_name.lower() or "cgg" in target_curves or target_geo == "cv_macro")
 
@@ -707,7 +711,7 @@ class SpiceDriver:
             for curve in curves:
 
                 # ========================================================
-                # 🚀 [分支] CV 提取逻辑
+                # 🍎 [分支] CV 提取逻辑
                 # ========================================================
                 if is_cv:
                     meas_df = self.dm.get_data(geo)  # CV 数据直接从全量数据拿
@@ -752,7 +756,7 @@ class SpiceDriver:
                     "pts": int(len(merged))
                 }
 
-                # Debug export (你写的最棒的调试功能，完美保留！)
+                # Debug export
                 if debug_align:
                     tag = f"{stage_name}_{meas_key}".replace("/", "_").replace("\\", "_")
                     try:
