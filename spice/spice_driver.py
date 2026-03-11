@@ -377,20 +377,20 @@ class SpiceDriver:
 
             loss = float(np.sqrt(total_val) * 40.0)
 
+
         else:
 
-            # 🚀 [Global Polish Mode] (Stage 2)
+            # 🚀 [Global Polish Mode] (Stage 2 - 全局全域模式)
 
-            # 策略：不分步骤，全域提取。但是对 Id-Vg 和 Id-Vd 采取不同的考核标准。
-
-            # 放弃亚阈值关注 (Log误差)，专注于强反型区 (Linear误差) 和 形状 (Gm/Gds)。
-
+            # 策略：不分步骤，全域提取。同时兼顾亚阈值区(Log)和强反型区(Linear + 形状)。
 
             loss_components = {
 
-                "idvg_lin": [],  # 转移曲线数值误差
+                "idvg_log": [],  # 转移曲线亚阈值误差 (NEW: 约束 Vth 和 SS)
 
-                "idvg_gm": [],  # 转移曲线斜率误差 (Mobility)
+                "idvg_lin": [],  # 转移曲线强反型数值误差
+
+                "idvg_gm": [],  # 转移曲线强反型斜率误差 (Mobility)
 
                 "idvd_lin": [],  # 输出曲线数值误差
 
@@ -412,49 +412,61 @@ class SpiceDriver:
 
                     if len(group) < 5: continue
 
-                    # 判定为 Id-Vg 扫描
-
                     if (group["VGS"].max() - group["VGS"].min()) > 0.1:
 
                         g = group.sort_values("VGS")
 
-                        # 1. 准备数据 (只看强反型区 Id > I_trans)
+                        # 拿到全量数据（为了计算正确的梯度）
 
-                        # 这样可以排除亚阈值噪声，专注于线性区和迁移率
+                        id_s_full = np.abs(g["ID_SIM"].values)
 
-                        mask = np.abs(g["ID_MEAS"]) > I_trans
+                        id_m_full = np.abs(g["ID_MEAS"].values)
 
-                        if np.sum(mask) < 3: continue
+                        x_full = g["VGS"].values
 
-                        id_s = np.abs(g["ID_SIM"].values)[mask]
+                        # --- 1. 亚阈值区 (Log 误差) ---
 
-                        id_m = np.abs(g["ID_MEAS"].values)[mask]
+                        # 过滤掉极小噪声，上限为 I_trans
 
-                        x = g["VGS"].values[mask]  # 对应的 Vg
+                        mask_sub = (id_m_full > 1e-12) & (id_m_full <= I_trans)
 
-                        # 2. Id-Vg Linear Error (数值误差)
+                        if np.sum(mask_sub) > 3:
+                            log_s = np.log10(id_s_full[mask_sub] + eps)
 
-                        # 使用相对误差平方
+                            log_m = np.log10(id_m_full[mask_sub] + eps)
 
-                        lin_err = ((id_s - id_m) / id_m) ** 2
+                            log_err = (log_s - log_m) ** 2
 
-                        loss_components["idvg_lin"].append(np.mean(lin_err))
+                            loss_components["idvg_log"].append(np.mean(log_err))
 
-                        # 3. Gm Error (斜率误差) -> 约束 U0, Ua, Ub
+                        # --- 2. 强反型区 (Linear + Gm 误差) ---
 
-                        # 注意：要在原始数据上算梯度，再 Mask，否则梯度在边界会错
+                        mask_str = id_m_full > I_trans
 
-                        # 这里简化处理：假设 mask 是连续的高电流区
+                        if np.sum(mask_str) > 3:
+                            # Linear Error (数值相对误差)
 
-                        gm_s = np.gradient(id_s, x)
+                            lin_err = ((id_s_full[mask_str] - id_m_full[mask_str]) / id_m_full[mask_str]) ** 2
 
-                        gm_m = np.gradient(id_m, x)
+                            loss_components["idvg_lin"].append(np.mean(lin_err))
 
-                        denom_gm = np.maximum(np.abs(gm_m), 1e-12)
+                            # Gm Error (斜率误差)
 
-                        gm_err = ((gm_s - gm_m) / denom_gm) ** 2
+                            # 注意：在全量数据上算完梯度再切片，保证物理意义正确
 
-                        loss_components["idvg_gm"].append(np.mean(gm_err))
+                            gm_s_full = np.gradient(id_s_full, x_full)
+
+                            gm_m_full = np.gradient(id_m_full, x_full)
+
+                            gm_s = gm_s_full[mask_str]
+
+                            gm_m = gm_m_full[mask_str]
+
+                            denom_gm = np.maximum(np.abs(gm_m), 1e-12)
+
+                            gm_err = ((gm_s - gm_m) / denom_gm) ** 2
+
+                            loss_components["idvg_gm"].append(np.mean(gm_err))
 
             # =========================================================
 
@@ -470,43 +482,35 @@ class SpiceDriver:
 
                     if len(group) < 5: continue
 
-                    # 判定为 Id-Vd 扫描
-
                     if (group["VDS"].max() - group["VDS"].min()) > 0.1:
 
                         g = group.sort_values("VDS")
 
-                        # 1. 准备数据 (同样只看强反型区，不过 Id-Vd 通常都是大的)
-
-                        mask = np.abs(g["ID_MEAS"]) > I_trans
-
-                        if np.sum(mask) < 3: continue
-
-                        id_s = np.abs(g["ID_SIM"].values)  # 全量数据算梯度用
+                        id_s = np.abs(g["ID_SIM"].values)
 
                         id_m = np.abs(g["ID_MEAS"].values)
 
                         x = g["VDS"].values
 
-                        # 2. Id-Vd Linear Error (数值误差) -> 约束 Rdsw, Vsat
+                        # 输出特性通常全量都在强反型，不过为了安全还是用 mask
 
-                        # 只计算 Mask 部分
+                        mask = id_m > I_trans
+
+                        if np.sum(mask) < 3: continue
+
+                        # 1. Id-Vd Linear Error (数值误差) -> 约束 Rdsw, Vsat
 
                         lin_err = ((id_s[mask] - id_m[mask]) / id_m[mask]) ** 2
 
                         loss_components["idvd_lin"].append(np.mean(lin_err))
 
-                        # 3. Gds Error (全域形状误差) -> 约束 Knee, Pclm
-
-                        # 沿用之前的 "Log-Gds + 关键区高权重" 策略
+                        # 2. Gds Error (全域形状误差) -> 约束 Knee, Pclm
 
                         gds_s = np.gradient(id_s, x)
 
                         gds_m = np.gradient(id_m, x)
 
                         max_gds_m = np.max(np.abs(gds_m))
-
-                        # 关键区：Gds > 2% 峰值 (线性区+膝盖)
 
                         active_region_mask = np.abs(gds_m) > (0.02 * max_gds_m)
 
@@ -515,8 +519,6 @@ class SpiceDriver:
                         gds_m_safe = np.maximum(gds_m, 1e-12)
 
                         base_gds_err = (np.log10(gds_s_safe) - np.log10(gds_m_safe)) ** 2
-
-                        # 权重注入
 
                         gds_weights = np.ones_like(base_gds_err)
 
@@ -532,7 +534,7 @@ class SpiceDriver:
 
             # =========================================================
 
-            # 计算各部分的平均 Loss，如果没有数据则为 0
+            val_idvg_log = np.mean(loss_components["idvg_log"]) if loss_components["idvg_log"] else 0.0
 
             val_idvg_lin = np.mean(loss_components["idvg_lin"]) if loss_components["idvg_lin"] else 0.0
 
@@ -542,24 +544,35 @@ class SpiceDriver:
 
             val_idvd_gds = np.mean(loss_components["idvd_gds"]) if loss_components["idvd_gds"] else 0.0
 
-            # 🚀 最终权重分配 (根据经验调整)
+            # 🚀 最终权重分配 (全域融合)
 
-            # Id-Vg Linear : 1.0 (基准)
+            # Id-Vg Log    : 100.0 (亚阈值极重要，直接决定Vth/SS)
 
-            # Id-Vg Gm     : 10.0 (形状比数值重要，修迁移率)
+            # Id-Vg Linear : 30.0  (强反型基准)
 
-            # Id-Vd Linear : 1.0 (基准)
+            # Id-Vg Gm     : 100.0 (形状比数值重要，修迁移率)
 
-            # Id-Vd Gds    : 50.0 (膝盖形状最难修，给最大权重)
+            # Id-Vd Linear : 30.0  (输出基准)
 
+            # Id-Vd Gds    : 100.0 (膝盖形状最难修，给大权重)
 
-            total_val = (30.0 * val_idvg_lin +
+            # Ion          : 200.0 (防止终点漂移)
 
-                         100* val_idvg_gm )
+            total_val = (
 
-            # 加上 Ion 锚点防止漂移 (可选，权重给小点)
+                    100.0 * val_idvg_log +
 
-            total_val += 200 * val_loss_ion
+                    30.0 * val_idvg_lin +
+
+                    100.0 * val_idvg_gm +
+
+                    30.0 * val_idvd_lin +
+
+                    100.0 * val_idvd_gds +
+
+                    300.0 * val_loss_ion
+
+            )
 
             loss = float(np.sqrt(total_val) * 10)
 

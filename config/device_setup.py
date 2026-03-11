@@ -41,28 +41,28 @@ PARAM_MODULES = {
 
     "long": {
         # --- Threshold Voltage [cite: 773-774] ---
-        "vth0":    (0.3, 0.8),       # Nom: 0.752
-        "k1":      (0.4, 1.1),         # Nom: 0.895
+        "vth0":    (0.40, 0.42),       # Nom: 0.752
+        "k1":      (0.2, 1.1),         # Nom: 0.895
         "k2":      (0.005, 0.015),     # Nom: 0.010
         #"k3":      (1.5, 2.5),         # Nom: 1.987
         #"k3b":     (1.3, 2.0),         # Nom: 1.682 [cite: 774]
 
         # --- Mobility [cite: 776-777] ---
-        "u0":      (0.065, 0.15),     # Nom: 0.046
-        "ua":      (-5e-10, -1e-9), # Nom: -5.72e-10
-        "ub":      (1.0e-18, 1e-16), # Nom: 3.76e-18
-        "uc":      (6.0e-11, 1.1e-9), # Nom: 8.80e-11
+        "u0":      (0.005, 0.15),     # Nom: 0.046
+        "ua":      (-5e-10, 1e-8), # Nom: -5.72e-10
+        "ub":      (1.0e-19, 1e-16), # Nom: 3.76e-18
+        "uc":      (-6.0e-19, 1.1e-9), # Nom: 8.80e-11
 
         # --- Saturation & Output [cite: 778-780] ---
         #"vsat":    (5.5e4, 7.5e4),     # Nom: 6.578e4 (这是关键!)
         "a0":      (0.4, 1.5),         # Nom: 1.126
-        "ags":     (0.12, 0.22),       # Nom: 0.171
+        "ags":     (0.001, 0.22),       # Nom: 0.171
         #"b0":      (1.8e-7, 3.2e-7),   # Nom: 2.49e-7
         "keta":    (0.001, 0.01),   # Nom: -0.0118
 
         # --- Subthreshold [cite: 780-781] ---
         "voff":    (-0.2, -0.05),     # Nom: -0.137
-        "nfactor": (0.01, 1.0),         # Nom: 0.889
+        "nfactor": (0.01, 5),         # Nom: 0.889
         #"minv":    (-0.5, -0.3),       # Nom: -0.419
         #"eta0":    (0.06, 0.10),       # Nom: 0.08
 
@@ -161,50 +161,11 @@ EXTRACTION_STAGES_CV = [
 # --- 任务 2: IV 长沟道提取流水线 (你之前的 EXTRACTION_STAGES) ---
 # 目标: 确定 Vth, Mobility, Vsat
 EXTRACTION_STAGES_IV_LONG = [
-    # Step 1: 亚阈值 (修门)
-    {
-        "name": "Stage_1_Vth_VBS0",
-        "description": "利用 Max-Gm 法，精准对齐 Vth",
 
-        # 🚀 唯一主角：vth0
-        # 如果 DIBL 严重，可以带上 dvt0，但建议长沟道只动 vth0
-        "active_params": ["vth0","nfactor","u0"],
-
-        # 只跑低压线性区 (Vds=0.05)
-        "target_curves": ["idvg_low"],
-
-        # 🚀 启用新写的跨导Vth模式
-        "loss_mode": "vth_VBS0",
-
-        # 这一步非常快，因为只算一个标量误差
-        "max_iters": 160,
-        "trust_region_scale": 0.1
-    },
-
-    # =========================================================
-    # Step 2: 亚阈值与体效应 (Body Effect)
-    # =========================================================
-    {
-        "name": "Stage_1_K1K2",
-        "description": "Vth已定，利用 Log 误差优化 Nfactor 和 K1/K2",
-
-        # 🚀 锁定 vth0 (不在列表里)，专门修其他参数
-        # 加入 k1, k2 (修体效应), nfactor (修斜率), voff (修拐点)
-        "active_params": ["k1", "k2", ],
-
-        # 必须包含不同 Vbs 的曲线
-        "target_curves": ["idvg_low"],
-
-        # 使用不含 Vth 惩罚的 Log 模式
-        "loss_mode": "log",
-
-        "max_iters": 80,
-        "trust_region_scale": 0.1
-    },
     {
         "name": "Stage_2_Polish",
         "description": "提取迁移率 U0 和 UA/UB",
-        "active_params": ["u0", "ua", "ub", "uc","a0", "ags", "keta" ],
+        "active_params": ["vth0","nfactor","k1", "k2", "u0", "ua", "ub", "uc","a0", "ags", "keta" ],
         # 注意: 此时 Stage 1 的参数会被自动锁定(Fixed)
         "target_curves": ["all"],
         "target_geometry": "long",
@@ -218,22 +179,6 @@ EXTRACTION_STAGES_IV_LONG = [
 EXTRACTION_STAGES_IV_SHORT = [
     # Step 1: 亚阈值修正 (Vth Roll-off & DIBL)
     # 短沟道最显著的特征是 Vth 随 L 减小而下降 (Roll-off) 以及 DIBL 效应
-    {
-        "name": "Stage_1_Short_Subthreshold",
-        "description": "提取短沟道 Vth 偏移 (DVT0/1) 和 DIBL 效应",
-        # 核心参数:
-        # dvt0, dvt1: 控制 Vth 随 L 减小的幅度 (Roll-off)
-        # lvth0: Vth 的长度反比修正项
-        "active_params": [
-              "dvt1","lpe0","lnfactor", #""lpeb","dvt0",
-        ],
-        "target_curves": ["idvg_low"], # 重点看亚阈值区和平移
-        "target_geometry": "short",    # ⚠️ 必须切换到短沟道器件 (L=0.6u)
-        "loss_mode": "log",            # 亚阈值用 Log
-        "max_iters": 160,
-        "trust_region_scale": 0.1
-        #"shape_weight_scale": 10.0
-    },
 
 
     {
@@ -241,7 +186,7 @@ EXTRACTION_STAGES_IV_SHORT = [
         "description": "短沟道参数全局微调",
         # 激活所有短沟道相关参数
         "active_params": [
-               "lu0","lint",  "lub", "vsat", "lags", "la0", "lua", "luc"#"drout", #"rdsw", #"pclm" #"lpe0", "lpeb", "cdsc","lua", "luc"，, "dsub", "eta0", "etab"
+            "dvt1", "lpe0", "lnfactor", "lu0","lint",  "lub", "vsat", "lags", "la0", "lua", "luc"#"drout", #"rdsw", #"pclm" #"lpe0", "lpeb", "cdsc","lua", "luc"，, "dsub", "eta0", "etab"
         ],
         "target_curves": ["all"],
         "target_geometry": "short",
@@ -252,8 +197,8 @@ EXTRACTION_STAGES_IV_SHORT = [
 
 ]
 PIPELINES = {
-    "cv": EXTRACTION_STAGES_CV,
-    "iv_long": EXTRACTION_STAGES_IV_LONG,
+    #"cv": EXTRACTION_STAGES_CV,
+    #"iv_long": EXTRACTION_STAGES_IV_LONG,
     "iv_short": EXTRACTION_STAGES_IV_SHORT  # 新增
 
 }
