@@ -65,7 +65,7 @@ class HeterogeneousTurboAgent:
             self.warmup_n = 24
         else:
             # 高维模式: 10 倍维度
-            self.warmup_n = 10 * self.dim
+            self.warmup_n = 40
 
         # 兜底：Warmup 点数不能少于 1 个 Batch
         self.warmup_n = max(self.warmup_n, self.total_batch_size)
@@ -314,7 +314,30 @@ class HeterogeneousTurboAgent:
         n_cands = tr.batch_size
 
         # 1. 确定信任域的搜索边界
+        '''
         weights = torch.ones(self.dim, device=DEVICE, dtype=DTYPE)
+        tr_lb = torch.clamp(center - weights * tr.length / 2.0, 0.0, 1.0)
+        tr_ub = torch.clamp(center + weights * tr.length / 2.0, 0.0, 1.0)
+        '''
+
+        try:
+            # BoTorch 的 SingleTaskGP 默认开启了 ARD
+            ard_lengthscales = self.model.covar_module.base_kernel.lengthscale.squeeze().detach()
+
+            # 2. 归一化权重：让所有权重的几何平均数/算术平均数在 1 附近
+            # Lengthscale 越大 -> 参数越不敏感 -> 探索步长应该越大
+            weights = ard_lengthscales / ard_lengthscales.mean()
+
+            # 3. 截断保护：防止在极度病态的物理空间中权重无限放大或缩小
+            # 限制在一个合理的拉伸比例内（例如最长边不能超过最短边的 100 倍）
+            weights = torch.clamp(weights, 0.1, 10.0)
+
+            # print(f"      [ARD] Extracted Weights Min: {weights.min().item():.3f}, Max: {weights.max().item():.3f}")
+        except Exception as e:
+            # 如果提取失败（极小概率），兜底回退到均匀权重
+            weights = torch.ones(self.dim, device=DEVICE, dtype=DTYPE)
+
+            # 4. 生成超长方体 (Hyper-rectangle) 的搜索边界
         tr_lb = torch.clamp(center - weights * tr.length / 2.0, 0.0, 1.0)
         tr_ub = torch.clamp(center + weights * tr.length / 2.0, 0.0, 1.0)
 
