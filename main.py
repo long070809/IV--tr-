@@ -194,171 +194,186 @@ def main():
     # ⬇️ 流水线顺序
     extraction_sequence = ['cv', 'iv_long', 'iv_short']
     # extraction_sequence = ['iv_short']
+    try:
+        for pipeline_key in extraction_sequence:
+            print(f"\n{'=' * 60}")
+            print(f"🚀 START PIPELINE: {pipeline_key.upper()}")
+            print(f"{'=' * 60}")
 
-    for pipeline_key in extraction_sequence:
-        print(f"\n{'=' * 60}")
-        print(f"🚀 START PIPELINE: {pipeline_key.upper()}")
-        print(f"{'=' * 60}")
-
-        stages = PIPELINES.get(pipeline_key)
-        if not stages:
-            print(f"⚠️ Warning: Pipeline {pipeline_key} not found in device_setup.py")
-            continue
-
-        # -----------------------------------------------------
-        # 3) 分阶段优化循环 (Stage Loop)
-        # -----------------------------------------------------
-        for stage_idx, stage_cfg in enumerate(stages):
-            stage_name = stage_cfg["name"]
-            active_names = stage_cfg["active_params"]
-            max_iters = int(stage_cfg["max_iters"])
-
-            print(f"\n>>> 🔄 Stage [{stage_idx + 1}/{len(stages)}]: {stage_name}")
-            print(f"    - Active ({len(active_names)}): {active_names}")
-
-            # =================================================================
-            # 🚀 [新增] 每阶段初始化动态边界和贴边计数器
-            # =================================================================
-            dynamic_bounds = {name: list(PARAM_BOUNDS[name]) for name in active_names}
-            boundary_hit_counter = {name: 0 for name in active_names}
-
-            # =================================================================
-            # 准备每一步的"热启动"向量 (Warm Start Vector)
-            # =================================================================
-            stage_initial_params = {}
-            for name in active_names:
-                if name in current_best_params:
-                    stage_initial_params[name] = current_best_params[name]
-                else:
-                    stage_initial_params[name] = 0.0
-
-            # 🚀 [微调] 传入 dynamic_bounds
-            warm_start_norm = normalize_params(stage_initial_params, active_names, dynamic_bounds)
+            stages = PIPELINES.get(pipeline_key)
+            if not stages:
+                print(f"⚠️ Warning: Pipeline {pipeline_key} not found in device_setup.py")
+                continue
 
             # -----------------------------------------------------
-            # 初始化 Agent
+            # 3) 分阶段优化循环 (Stage Loop)
             # -----------------------------------------------------
-            dim = len(active_names)
-            bounds_tensor = torch.zeros((2, dim), dtype=DTYPE, device=DEVICE)
-            bounds_tensor[1] = 1.0
+            for stage_idx, stage_cfg in enumerate(stages):
+                stage_name = stage_cfg["name"]
+                active_names = stage_cfg["active_params"]
+                max_iters = int(stage_cfg["max_iters"])
 
-            agent = HeterogeneousTurboAgent(
-                bounds=bounds_tensor,
-                active_param_names=active_names,
-                n_trust_regions=2,
-                batch_size=BATCH_SIZE
-            )
-
-            # 设置 Warmup 轮数
-            real_rounds = math.ceil(agent.warmup_n / BATCH_SIZE)
-            print(f"    🎲 [Config] Global Warmup (Sobol) for {real_rounds} rounds (Agent Decided).")
-
-            sims_per_loop = BATCH_SIZE
-            n_loops = max(1, math.ceil(max_iters / sims_per_loop))
-            pbar = tqdm(range(n_loops), desc=f"Optimizing {stage_name}")
-
-            best_stage_loss = 1e30
-            best_stage_rms = 100.0
-
-            # -----------------------------------------------------
-            # 优化主循环
-            # -----------------------------------------------------
-            for loop_idx in pbar:
-
-                # A) Ask: 向 Agent 要一批点
-                candidates_norm = agent.ask(x_center=None)
-
-                # 强行注入热启动点 (仅在第 0 轮)
-                if loop_idx == 0:
-                    candidates_norm[0] = warm_start_norm.view(-1)
-                    print(f"       -> 💉 Injected Warm Start point into Batch 0")
-
-                tasks = []
-                for i in range(candidates_norm.shape[0]):
-                    # 🚀 [微调] 传入 dynamic_bounds
-                    cand_phys = denormalize_params(candidates_norm[i], active_names, dynamic_bounds)
-                    # 🚀 [微调] 将 dynamic_bounds 塞进 tasks 里
-                    tasks.append((cand_phys, current_best_params, driver, stage_cfg, dynamic_bounds))
-
-                # C) 并行仿真 (这一段完全保留了你的逻辑)
-                batch_obj = []
-                with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-                    results = list(executor.map(evaluate_one_candidate, tasks))
-
-                # D) 处理结果
-                for loss_val, rms_val, cand_phys in results:
-                    obj = -loss_val
-                    batch_obj.append(obj)
-
-                    if loss_val < best_stage_loss:
-                        best_stage_loss = loss_val
-                        best_stage_rms = rms_val
-                        current_best_params.update(cand_phys)
-                        pbar.set_postfix({"Loss": f"{loss_val:.4f}"})
-
-                # E) Tell
-                batch_Y = torch.tensor(batch_obj, dtype=DTYPE, device=DEVICE).view(-1, 1)
-                agent.tell(candidates_norm, batch_Y)
+                print(f"\n>>> 🔄 Stage [{stage_idx + 1}/{len(stages)}]: {stage_name}")
+                print(f"    - Active ({len(active_names)}): {active_names}")
 
                 # =================================================================
-                # 🚀 [新增算法创新区] 边界感知的自适应可行域扩展机制
+                # 🚀 [新增] 每阶段初始化动态边界和贴边计数器
                 # =================================================================
-                expanded_any = False
-                old_bounds = {k: list(v) for k, v in dynamic_bounds.items()}
+                dynamic_bounds = {name: list(PARAM_BOUNDS[name]) for name in active_names}
+                boundary_hit_counter = {name: 0 for name in active_names}
 
+                # =================================================================
+                # 准备每一步的"热启动"向量 (Warm Start Vector)
+                # =================================================================
+                stage_initial_params = {}
                 for name in active_names:
-                    val = current_best_params[name]
-                    lo, hi = dynamic_bounds[name]
-                    span = hi - lo
-
-                    # 判定是否“贴边”：距离边界不足 2%
-                    hit_lower = (val <= lo + 0.02 * span)
-                    hit_upper = (val >= hi - 0.02 * span)
-
-                    if hit_lower or hit_upper:
-                        boundary_hit_counter[name] += 1
+                    if name in current_best_params:
+                        stage_initial_params[name] = current_best_params[name]
                     else:
-                        boundary_hit_counter[name] = 0
+                        stage_initial_params[name] = 0.0
 
-                    # 连续 2 轮贴边，判定原边界属于“人工偏见”，触发扩展！
-                    if boundary_hit_counter[name] >= 8:
-                        expanded_any = True
-                        if hit_lower:
-                            new_lo = lo - 0.2 * span  # 向外扩 30%
-                            if lo >= 0 and new_lo < 0: new_lo = 1e-12  # 保护物理非负数
-                            dynamic_bounds[name][0] = new_lo
-                            # ⚠️ 这里用你的原有print风格输出，不破坏你的控制台美感
-                            print(f"\n    🌌 [Boundary Expanded] {name} Hit Lower Bound! Expanding to {new_lo:.3e}")
-                        elif hit_upper:
-                            new_hi = hi + 0.3 * span
-                            dynamic_bounds[name][1] = new_hi
-                            print(f"\n    🌌 [Boundary Expanded] {name} Hit Upper Bound! Expanding to {new_hi:.3e}")
+                # 🚀 [微调] 传入 dynamic_bounds
+                warm_start_norm = normalize_params(stage_initial_params, active_names, dynamic_bounds)
 
-                        boundary_hit_counter[name] = 0
+                # -----------------------------------------------------
+                # 初始化 Agent
+                # -----------------------------------------------------
+                dim = len(active_names)
+                bounds_tensor = torch.zeros((2, dim), dtype=DTYPE, device=DEVICE)
+                bounds_tensor[1] = 1.0
 
-                # 若发生扩张，立刻对 Agent 实行空间重映射
-                if expanded_any:
-                    print("    🔄 [Re-normalization] Remapping agent's memory to new boundary space...")
-                    remap_agent_memory(agent, active_names, old_bounds, dynamic_bounds)
-                    agent.model = None  # 清空GP模型，强迫下一轮重新拟合
+                agent = HeterogeneousTurboAgent(
+                    bounds=bounds_tensor,
+                    active_param_names=active_names,
+                    n_trust_regions=4,
+                    batch_size=BATCH_SIZE
+                )
 
-            print(f"    ✅ {stage_name} Finished | Best Loss={best_stage_loss:.4f}")
+                # 设置 Warmup 轮数
+                real_rounds = math.ceil(agent.warmup_n / BATCH_SIZE)
+                print(f"    🎲 [Config] Global Warmup (Sobol) for {real_rounds} rounds (Agent Decided).")
 
-            # -----------------------------------------------------
-            # 阶段存档
-            # -----------------------------------------------------
-            stage_l_path = OUTPUT_DIR / f"model_after_{stage_name}.l"
-            save_model_card_from_template(
-                template_path=MODEL_CARD_PATH,
-                output_path=stage_l_path,
-                params_to_write=current_best_params
-            )
+                sims_per_loop = BATCH_SIZE
+                n_loops = max(1, math.ceil(max_iters / sims_per_loop))
+                pbar = tqdm(range(n_loops), desc=f"Optimizing {stage_name}")
 
-    # 最终保存
-    final_l_path = OUTPUT_DIR / "final_best_model.l"
-    save_model_card_from_template(MODEL_CARD_PATH, final_l_path, current_best_params)
-    print(f"\n🏆 Done! Final model: {final_l_path}")
+                best_stage_loss = 1e30
+                best_stage_rms = 100.0
 
+                # -----------------------------------------------------
+                # 优化主循环
+                # -----------------------------------------------------
+                for loop_idx in pbar:
+
+                    # A) Ask: 向 Agent 要一批点
+                    candidates_norm = agent.ask(x_center=None)
+
+                    # 强行注入热启动点 (仅在第 0 轮)
+                    if loop_idx == 0:
+                        candidates_norm[0] = warm_start_norm.view(-1)
+                        print(f"       -> 💉 Injected Warm Start point into Batch 0")
+
+                    tasks = []
+                    for i in range(candidates_norm.shape[0]):
+                        # 🚀 [微调] 传入 dynamic_bounds
+                        cand_phys = denormalize_params(candidates_norm[i], active_names, dynamic_bounds)
+                        # 🚀 [微调] 将 dynamic_bounds 塞进 tasks 里
+                        tasks.append((cand_phys, current_best_params, driver, stage_cfg, dynamic_bounds))
+
+                    # C) 并行仿真 (这一段完全保留了你的逻辑)
+                    batch_obj = []
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+                        results = list(executor.map(evaluate_one_candidate, tasks))
+
+                    # D) 处理结果
+                    for loss_val, rms_val, cand_phys in results:
+                        obj = -loss_val
+                        batch_obj.append(obj)
+
+                        if loss_val < best_stage_loss:
+                            best_stage_loss = loss_val
+                            best_stage_rms = rms_val
+                            current_best_params.update(cand_phys)
+                            pbar.set_postfix({"Loss": f"{loss_val:.4f}"})
+
+                    # E) Tell
+                    batch_Y = torch.tensor(batch_obj, dtype=DTYPE, device=DEVICE).view(-1, 1)
+                    agent.tell(candidates_norm, batch_Y)
+
+                    # =================================================================
+                    # 🚀 [新增算法创新区] 边界感知的自适应可行域扩展机制
+                    # =================================================================
+                    expanded_any = False
+                    old_bounds = {k: list(v) for k, v in dynamic_bounds.items()}
+
+                    for name in active_names:
+                        val = current_best_params[name]
+                        lo, hi = dynamic_bounds[name]
+                        span = hi - lo
+
+                        # 判定是否“贴边”：距离边界不足 2%
+                        hit_lower = (val <= lo + 0.02 * span)
+                        hit_upper = (val >= hi - 0.02 * span)
+
+                        if hit_lower or hit_upper:
+                            boundary_hit_counter[name] += 1
+                        else:
+                            boundary_hit_counter[name] = 0
+
+                        # 连续 2 轮贴边，判定原边界属于“人工偏见”，触发扩展！
+                        if boundary_hit_counter[name] >= 40:
+                            expanded_any = True
+                            if hit_lower:
+                                new_lo = lo - 0.2 * span  # 向外扩 30%
+                                if lo >= 0 and new_lo < 0: new_lo = 1e-12  # 保护物理非负数
+                                dynamic_bounds[name][0] = new_lo
+                                # ⚠️ 这里用你的原有print风格输出，不破坏你的控制台美感
+                                print(f"\n    🌌 [Boundary Expanded] {name} Hit Lower Bound! Expanding to {new_lo:.3e}")
+                            elif hit_upper:
+                                new_hi = hi + 0.01 * span
+                                dynamic_bounds[name][1] = new_hi
+                                print(f"\n    🌌 [Boundary Expanded] {name} Hit Upper Bound! Expanding to {new_hi:.3e}")
+
+                            boundary_hit_counter[name] = 0
+
+                    # 若发生扩张，立刻对 Agent 实行空间重映射
+                    if expanded_any:
+                        print("    🔄 [Re-normalization] Remapping agent's memory to new boundary space...")
+                        remap_agent_memory(agent, active_names, old_bounds, dynamic_bounds)
+                        agent.model = None  # 清空GP模型，强迫下一轮重新拟合
+
+                print(f"    ✅ {stage_name} Finished | Best Loss={best_stage_loss:.4f}")
+
+                # -----------------------------------------------------
+                # 阶段存档
+                # -----------------------------------------------------
+                stage_l_path = OUTPUT_DIR / f"model_after_{stage_name}.l"
+                save_model_card_from_template(
+                    template_path=MODEL_CARD_PATH,
+                    output_path=stage_l_path,
+                    params_to_write=current_best_params
+                )
+
+        # 最终保存
+        final_l_path = OUTPUT_DIR / "final_best_model.l"
+        save_model_card_from_template(MODEL_CARD_PATH, final_l_path, current_best_params)
+        print(f"\n🏆 Done! Final model: {final_l_path}")
+
+    except KeyboardInterrupt:
+        print("\n" + "!" * 60)
+        print("🛑 [INTERRUPT] 检测到手动暂停/终止 (Ctrl+C)！")
+        print("    ⚠️ 正在中止后续仿真任务...")
+        print("    💾 正在为你打包保存目前为止找到的最佳参数集...")
+
+        emergency_l_path = OUTPUT_DIR / "emergency_saved_best_model.l"
+        try:
+            save_model_card_from_template(MODEL_CARD_PATH, emergency_l_path, current_best_params)
+            print(f"    ✅ 紧急存档成功！文件位置: {emergency_l_path}")
+        except Exception as e:
+            print(f"    ❌ 紧急存档失败: {e}")
+
+        print("!" * 60 + "\n")
+        sys.exit(0)  # 安全退出程序
 
 if __name__ == "__main__":
     main()

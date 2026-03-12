@@ -81,22 +81,23 @@ PARAM_MODULES = {
         #"dvt0":    (0, 10),  # Nom: 13.54 [cite: 775]
         "dvt0":    (0, 2.91),
         "dvt1":    (0.4, 1.2),         # Nom: 0.585 [cite: 775]
-        #"dvt2":    (0.01, 0.04),       # Nom: 0.024 [cite: 776] (正值!)
+        "dvt2":    (-0.01, 0.04),       # Nom: 0.024 [cite: 776] (正值!)
         "lpe0":    (8.0e-8, 1.5e-7),   # Nom: 1.01e-7 [cite: 775]
-        "lpeb":    (8.0e-8, 1.5e-6),
+        "lpeb":    (0, 1.5e-6),
         "cdsc":    (0.1e-4, 2.1e-4),   # Nom: 1646.0 (注意你之前的800太低了)
         "lnfactor":  (0.01,0.1),
-        #"rdsw": (0, 2000.0),  # Nom: 1646.0 (注意你之前的800
+
         #"prwg": (0,1),
         "lint": (-1e-8,8e-8),
         "lu0":   (0.001, 0.1),
-        "lua":   (0,1e-9),
-        "lub":   (0,3e-17),
-        "luc":  (0,3e-11),
+        "lua":   (-1e-8,1e-8),
+        "lub":   (-8e-18,3e-17),
+        "luc":  (-1e-9,-3e-11),
 
         "dsub":     (0.1,0.8),
-        "eta0":     (0.05,0.1),
-        "etab" :    (-0.15,-0.05),
+        "eta0":     (0.01,0.1),
+        "etab" :    (-0.01,-0.05),
+
 
 
 
@@ -105,10 +106,10 @@ PARAM_MODULES = {
         #"lvsat":   (1e-3, 10e-3),
         "lags":    (1.0e-7, 8.0e-7),
         "la0":     (-2.0e-6,-5.0e-7) ,# Nom: 0.160
-        "drout":   (0.02, 0.08),         # Nom: 0.56
-        "rdsw": (0, 2000.0),  # Nom: 1646.0 (注意你之前的800
-        #"pdiblc1": (0.2, 0.4),         # Nom: 0.28
-        "pclm": (0.001,0.5),  # Nom: 1646.0 (注意你之前的800
+        "drout":   (0.02, 0.8),         # Nom: 0.56
+        "rdsw": (0, 400.0),  # Nom: 1646.0 (注意你之前的800
+        "pdiblc1": (0.01, 0.4),         # Nom: 0.28
+        "pclm": (0.001,0.12),  # Nom: 1646.0 (注意你之前的800
     },
 }
 
@@ -186,12 +187,12 @@ EXTRACTION_STAGES_IV_SHORT = [
         "description": "短沟道参数全局微调",
         # 激活所有短沟道相关参数
         "active_params": [
-            "dvt1", "lpe0", "lnfactor", "lu0","lint",  "lub", "vsat", "lags", "la0", "lua", "luc"#"drout", #"rdsw", #"pclm" #"lpe0", "lpeb", "cdsc","lua", "luc"，, "dsub", "eta0", "etab"
+            "dvt1", "lpe0", "lnfactor", "lu0","lint",  "lub", "vsat", "lags", "la0", "lua", "luc","drout", "rdsw", "pclm" , "lpeb",  "dsub", "eta0", "etab","dvt2","pdiblc1"
         ],
         "target_curves": ["all"],
         "target_geometry": "short",
         "loss_mode": "weighted",
-        "max_iters": 400,
+        "max_iters": 800,
         "trust_region_scale": 0.1
     },
 

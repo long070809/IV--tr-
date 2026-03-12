@@ -36,7 +36,7 @@ class TurboState:
     length_max: float = 1.6
     failure_counter: int = 0
     success_counter: int = 0
-    failure_tolerance: int = 4
+    failure_tolerance: int = 8
     success_tolerance: int = 2
     best_value: float = -float("inf")
     restart_triggered: bool = False
@@ -44,7 +44,7 @@ class TurboState:
 
 
 class HeterogeneousTurboAgent:
-    def __init__(self, bounds, active_param_names, n_trust_regions=2, batch_size=8, seed=None):
+    def __init__(self, bounds, active_param_names, n_trust_regions=4, batch_size=8, seed=None):
         self.seed = seed if seed is not None else int(time.time())
         torch.manual_seed(self.seed)
 
@@ -302,29 +302,44 @@ class HeterogeneousTurboAgent:
                 pass
             except Exception:
                 pass
+#qucb采样
+
 
     def _propose_for_tr(self, tr, center):
+        """
+        🚀 [重构为 Discrete Thompson Sampling]
+        原版 TuRBO 的灵魂：抛弃缓慢的 qUCB 梯度联合优化，
+        采用高密度的 Sobol 离散采样 + 后验概率抽样，极大提升大 Batch Size 下的生成速度和多样性。
+        """
         n_cands = tr.batch_size
 
-        # 为了稳定，强制把 ARD 替换成了全 1 权重
+        # 1. 确定信任域的搜索边界
         weights = torch.ones(self.dim, device=DEVICE, dtype=DTYPE)
-
         tr_lb = torch.clamp(center - weights * tr.length / 2.0, 0.0, 1.0)
         tr_ub = torch.clamp(center + weights * tr.length / 2.0, 0.0, 1.0)
 
-        acq = qUpperConfidenceBound(
-            model=self.model,
-            beta=0.5,  # 🌟 关键参数：0.1 代表极其贪婪，优先相信均值去寻找 Loss 最低点
-            sampler=None,
-        )
+        # 2. 在信任域内撒下密集的候选点 (维度越高，撒点越多，最大 5000)
+        n_raw_samples = min(5000, max(2000, 200 * self.dim))
 
-        cand, _ = optimize_acqf(
-            acq_function=acq,
-            bounds=torch.stack([tr_lb, tr_ub]),
-            q=n_cands,
-            num_restarts=10,
-            raw_samples=512,
-            options={"maxiter": 100},
+        # 使用 Sobol 生成 [0, 1] 的均匀点，并缩放到当前 TR 的 [tr_lb, tr_ub] 范围内
+        raw_X = self.sobol.draw(n_raw_samples).to(dtype=DTYPE, device=DEVICE)
+        X_cand = tr_lb + (tr_ub - tr_lb) * raw_X
 
-        )
+        # 3. 执行 Thompson Sampling (汤普森采样)
+        # 核心：直接向 GP 模型要 n_cands 个“平行宇宙”的函数预测
+        with torch.no_grad():  # 不需要梯度，速度极快
+            # 计算这 n_raw_samples 个点的后验分布
+            posterior = self.model.posterior(X_cand)
+
+            # rsample 的形状: (n_cands, n_raw_samples, 1)
+            # 我们直接抽出 n_cands (即 batch_size) 组样本
+            ts_samples = posterior.rsample(sample_shape=torch.Size([n_cands])).squeeze(-1)
+
+        # 4. 在每个“平行宇宙”里，挑出预测值最大的那个点的索引
+        # best_indices 形状为 (n_cands,)
+        best_indices = torch.argmax(ts_samples, dim=1)
+
+        # 5. 取出这些点作为最终交给 SPICE 去跑的候选点
+        cand = X_cand[best_indices]
+
         return cand

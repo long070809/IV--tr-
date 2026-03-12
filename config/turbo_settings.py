@@ -32,8 +32,8 @@ USE_STAGE_WARMUP = False    #warm-up
 USE_ASPA_WARMUP = True
 USE_ANN_SURROGATE = False
 # ================= 2. 运行参数 =================
-N_TRUST_REGIONS = 2         # 信赖域数量 (TuRBO-m 的 m)
-BATCH_SIZE = 8               # 并行 Batch 大小
+N_TRUST_REGIONS = 4         # 信赖域数量 (TuRBO-m 的 m)
+BATCH_SIZE = 16               # 并行 Batch 大小
 N_INIT = 40                  # 初始采样点数量 (通常是维度的 2~3 倍)
 MAX_WORKERS = 8
 
