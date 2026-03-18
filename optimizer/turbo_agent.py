@@ -31,12 +31,12 @@ from config.turbo_settings import DEVICE, DTYPE
 class TurboState:
     dim: int
     batch_size: int
-    length: float = 1.6
-    length_min: float = 0.2
+    length: float = 0.8
+    length_min: float = 0.05
     length_max: float = 1.6
     failure_counter: int = 0
     success_counter: int = 0
-    failure_tolerance: int = 8
+    failure_tolerance: int = 6
     success_tolerance: int = 2
     best_value: float = -float("inf")
     restart_triggered: bool = False
@@ -304,65 +304,83 @@ class HeterogeneousTurboAgent:
                 pass
 #qucb采样
 
-
     def _propose_for_tr(self, tr, center):
         """
-        🚀 [重构为 Discrete Thompson Sampling]
-        原版 TuRBO 的灵魂：抛弃缓慢的 qUCB 梯度联合优化，
-        采用高密度的 Sobol 离散采样 + 后验概率抽样，极大提升大 Batch Size 下的生成速度和多样性。
+        🚀 [Phase-Aware 调度中心]
+        根据信任域边长 L，自适应切换 TS (全局快搜) 和 qLogEI (局部精修)
         """
-        n_cands = tr.batch_size
+        # 阈值设为 0.2，加一点浮点数安全余量
+        if tr.length > 0.2 + 1e-5:
+            cand = self._run_thompson_sampling(tr, center)
+            mode_str = "TS (Global Explore)"
+        else:
+            try:
+                # 框已经很小，地形近似凸包，切换为 qLogEI 获取极致梯度
+                cand = self._run_qLogEI(tr, center)
+                mode_str = "qLogEI (Local Fine-tune)"
+            except Exception as e:
+                # 兜底防护：如果 qLogEI 遇到病态矩阵报错，自动降级回 TS
+                cand = self._run_thompson_sampling(tr, center)
+                mode_str = "TS (Fallback from EI Error)"
 
-        # 1. 确定信任域的搜索边界
-        '''
-        weights = torch.ones(self.dim, device=DEVICE, dtype=DTYPE)
-        tr_lb = torch.clamp(center - weights * tr.length / 2.0, 0.0, 1.0)
-        tr_ub = torch.clamp(center + weights * tr.length / 2.0, 0.0, 1.0)
-        '''
+        print(f"      🔬 [Phase-Aware] L={tr.length:.4f} | Triggered Mode: {mode_str}")
+        return cand
 
+    def _get_tr_bounds(self, tr, center):
+        """计算当前信任域的边界"""
         try:
-            # BoTorch 的 SingleTaskGP 默认开启了 ARD
+            # 提取 ARD lengthscales 获取权重
             ard_lengthscales = self.model.covar_module.base_kernel.lengthscale.squeeze().detach()
-
-            # 2. 归一化权重：让所有权重的几何平均数/算术平均数在 1 附近
-            # Lengthscale 越大 -> 参数越不敏感 -> 探索步长应该越大
             weights = ard_lengthscales / ard_lengthscales.mean()
-
-            # 3. 截断保护：防止在极度病态的物理空间中权重无限放大或缩小
-            # 限制在一个合理的拉伸比例内（例如最长边不能超过最短边的 100 倍）
             weights = torch.clamp(weights, 0.1, 10.0)
-
-            # print(f"      [ARD] Extracted Weights Min: {weights.min().item():.3f}, Max: {weights.max().item():.3f}")
-        except Exception as e:
-            # 如果提取失败（极小概率），兜底回退到均匀权重
+        except Exception:
             weights = torch.ones(self.dim, device=DEVICE, dtype=DTYPE)
 
-            # 4. 生成超长方体 (Hyper-rectangle) 的搜索边界
+        # 生成当前小框的上下界
         tr_lb = torch.clamp(center - weights * tr.length / 2.0, 0.0, 1.0)
         tr_ub = torch.clamp(center + weights * tr.length / 2.0, 0.0, 1.0)
+        return tr_lb, tr_ub
 
-        # 2. 在信任域内撒下密集的候选点 (维度越高，撒点越多，最大 5000)
+    def _run_thompson_sampling(self, tr, center):
+        """阶段一：使用 Thompson Sampling 进行高密度离散抽样 (你的原版逻辑)"""
+        tr_lb, tr_ub = self._get_tr_bounds(tr, center)
+        n_cands = tr.batch_size
         n_raw_samples = min(5000, max(2000, 200 * self.dim))
 
-        # 使用 Sobol 生成 [0, 1] 的均匀点，并缩放到当前 TR 的 [tr_lb, tr_ub] 范围内
         raw_X = self.sobol.draw(n_raw_samples).to(dtype=DTYPE, device=DEVICE)
         X_cand = tr_lb + (tr_ub - tr_lb) * raw_X
 
-        # 3. 执行 Thompson Sampling (汤普森采样)
-        # 核心：直接向 GP 模型要 n_cands 个“平行宇宙”的函数预测
-        with torch.no_grad():  # 不需要梯度，速度极快
-            # 计算这 n_raw_samples 个点的后验分布
+        with torch.no_grad():
             posterior = self.model.posterior(X_cand)
-
-            # rsample 的形状: (n_cands, n_raw_samples, 1)
-            # 我们直接抽出 n_cands (即 batch_size) 组样本
             ts_samples = posterior.rsample(sample_shape=torch.Size([n_cands])).squeeze(-1)
 
-        # 4. 在每个“平行宇宙”里，挑出预测值最大的那个点的索引
-        # best_indices 形状为 (n_cands,)
         best_indices = torch.argmax(ts_samples, dim=1)
+        return X_cand[best_indices]
 
-        # 5. 取出这些点作为最终交给 SPICE 去跑的候选点
-        cand = X_cand[best_indices]
+    def _run_qLogEI(self, tr, center):
+        """
+        🚀 阶段二：使用 qLogEI 进行手术刀级别的精确梯度下降
+        注意：搜索严格被限制在当前 Trust Region 的小框内！
+        """
+        tr_lb, tr_ub = self._get_tr_bounds(tr, center)
 
-        return cand
+        # BoTorch 优化器需要的 bounds 格式: (2, dim)
+        acq_bounds = torch.stack([tr_lb, tr_ub])
+
+        # 拿到全局历史最优的 Loss 值作为基准
+        best_f = self.train_Y.max()
+
+        # 使用 qLogEI (比普通 qEI 对微小梯度更敏感，防止数值下溢)
+        acq_func = qLogExpectedImprovement(model=self.model, best_f=best_f)
+
+        # 在这个微小的框内进行多起点 L-BFGS-B 优化
+        # 因为框很小，这里不会遭遇 Standard BO 那种 20 维全域 EI=0 的灾难！
+        candidates, _ = optimize_acqf(
+            acq_function=acq_func,
+            bounds=acq_bounds,
+            q=tr.batch_size,
+            num_restarts=3,  # 重启次数不需要太多，因为框已经很小了
+            raw_samples=128,  # 在小框里撒 128 个起点绝对够了
+            options={"batch_limit": 3, "maxiter": 100},  # 限制计算时间
+        )
+        return candidates

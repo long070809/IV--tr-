@@ -18,6 +18,29 @@ class SpiceDriver:
     # -------------------------
     # Helper: Convert dict to SPICE string (CRITICAL FIX)
     # -------------------------
+    # -------------------------
+    # 🚀 [新增] 完美对标 MBP 的真实物理 RMS 误差计算
+    # -------------------------
+        # -------------------------
+        # 🚀 [新增] 完美对标 MBP 的真实物理 RMS 误差计算 (已修复曲线最大值分母)
+        # -------------------------
+    def _compute_mbp_rms(self, y_meas, y_sim):
+        """
+        计算对标 MBP 软件的 RMS 误差 (Percentage)
+        公式: RMS = sqrt( 1/N * sum( (mea_i - sim_i) / max(|mea|_max, |sim_i|) )^2 ) * 100%
+        """
+        eps = 1e-14
+
+        # 🚀 [极其关键的修复] 获取整条测量曲线的全局最大值 (Ion)
+        mea_max = np.max(np.abs(y_meas))
+
+        # MBP 的精髓：分母使用曲线全局最大值，防止亚阈值区微小电流导致相对误差爆炸
+        denom = np.maximum(mea_max, np.abs(y_sim))
+        denom = np.maximum(denom, eps)
+
+        rel_err = (y_meas - y_sim) / denom
+        rms = np.sqrt(np.mean(rel_err ** 2)) * 100.0
+        return float(rms)
     def _dict_to_spice_str(self, params):
         """
         Converts the parameter dictionary to a SPICE model string.
@@ -192,15 +215,9 @@ class SpiceDriver:
 
         # RMS (Debug)
         # 修正：先定义 mask 防止报错
+        # 🚀 [修改] 使用 MBP 官方公式计算整条曲线的真实误差
         lin_mask = y_meas > 1e-12
-
-        if np.sum(lin_mask) > 3:
-            rel = (y_sim[lin_mask] - y_meas[lin_mask]) / y_meas[lin_mask]
-            rms = float(np.sqrt(np.mean(rel ** 2)) * 100.0)
-            rms = min(rms, 100.0)
-        else:
-            rms = 100.0
-
+        rms = self._compute_mbp_rms(y_meas, y_sim)
         # Log & Linear Errors
         log_sim = np.log10(y_sim + eps)
         log_meas = np.log10(y_meas + eps)
@@ -560,7 +577,7 @@ class SpiceDriver:
 
             total_val = (
 
-                    100.0 * val_idvg_log +
+                    300.0 * val_idvg_log +
 
                     30.0 * val_idvg_lin +
 
@@ -570,7 +587,7 @@ class SpiceDriver:
 
                     100.0 * val_idvd_gds +
 
-                    300.0 * val_loss_ion
+                    200.0 * val_loss_ion
 
             )
 
@@ -631,15 +648,15 @@ class SpiceDriver:
 
         # 放大数值，以便与 IV 的 Loss 数量级对齐，利于 TuRBO 优化
         loss = float(np.sqrt(total_loss) * 100.0)
-        rms = float(np.sqrt(loss_val) * 100.0)
-        rms = min(rms, 100.0)
-
+        rms = self._compute_mbp_rms(y_meas, y_sim)
         return loss, rms, align_ratio, merged
 
         # -------------------------
         # ✅ Modified: run_stage (完美兼容 CV + IV 的终极版)
         # -------------------------
         # -------------------------
+
+    '''
     def run_stage(self, sim_params_dict, stage, dynamic_bounds=None, debug_align=False):
         """
         sim_params_dict: Physical params dict (passed from main program)
@@ -783,6 +800,107 @@ class SpiceDriver:
         if not loss_list:
             total_loss = 1e6
         else:
+            total_loss = float(np.mean(loss_list))
+
+        total_rms = float(np.mean(rms_list)) if rms_list else 100.0
+
+        return {
+            "loss": total_loss,
+            "real_mse": total_rms,
+            "align": align_info,
+            "breakdown": breakdown
+        }
+
+    '''
+    def run_stage(self, sim_params_dict, stage, dynamic_bounds=None, debug_align=False):
+        """
+        🚀 [终极魔改版] 完美支持 CV 与 IV (长短沟道) 在同一 Stage 混合评估
+        """
+        if not isinstance(sim_params_dict, dict):
+            raise TypeError("run_stage now only accepts dict form physical parameters")
+
+        params = self._clamp_params_dict(sim_params_dict, dynamic_bounds)
+        stage_name = stage.get("name", "Stage")
+        loss_mode = stage.get("loss_mode", "weighted")
+        shape_weight_scale = stage.get("shape_weight_scale", 1.0)
+
+        # 拿到当前阶段需要跑的所有几何尺寸 (例如: ["cv_macro", "long", "short"])
+        geo_keys = stage.get("geo_keys", ["long"])
+        target_curves = stage.get("target_curves", ["all"])
+
+        breakdown = {}
+        align_info = {}
+        loss_list = []
+        rms_list = []
+
+        # ========================================================
+        # 🍎 核心循环：针对传进来的每一个 Geometry，自动分配物理引擎
+        # ========================================================
+        for geo in geo_keys:
+            if geo not in GEOMETRIES:
+                continue
+
+            geo_cfg = dict(GEOMETRIES[geo])
+            geo_cfg["name"] = geo
+            current_W = geo_cfg.get('W', 1e-6)
+            current_L = geo_cfg.get('L', 1e-6)
+            geo_weight = float(geo_cfg.get("weight", 1.0))
+
+            # 动态判定当前这个 geo 是不是 CV
+            is_current_geo_cv = (geo == "cv_macro")
+
+            if is_current_geo_cv:
+                # -------------------------
+                # 🍏 跑 CV 分支
+                # -------------------------
+                meas_df = self.dm.get_data(geo)
+                if meas_df is None or meas_df.empty: continue
+
+                sim_df = run_simulation(params, geo_cfg, mode="CV", iv_task="cgg")
+                loss, rms, align_ratio, merged = self._align_and_score_cv(sim_df, meas_df)
+
+                # CV Loss 放大权重，强迫 Toxe 和 Ndep 优先归位
+                weighted_loss = loss * geo_weight * 2.0
+                loss_list.append(weighted_loss)
+                rms_list.append(rms)
+
+                meas_key = f"cgg_{geo}"
+                align_info[meas_key] = align_ratio
+                breakdown[meas_key] = {"loss": float(loss), "rms": float(rms), "pts": int(len(merged))}
+
+            else:
+                # -------------------------
+                # 🍎 跑 IV 分支 (长/短沟道)
+                # -------------------------
+                # 解析需要跑的 IV 曲线
+                if "all" in target_curves:
+                    iv_curves = ["idvg_low", "idvg_high", "idvd"]
+                else:
+                    iv_curves = [c for c in target_curves if c != "cgg"]
+
+                for curve in iv_curves:
+                    meas_key = f"{curve}_{geo}"
+                    meas_df = self.dm.iv12.get(meas_key)
+                    if meas_df is None or meas_df.empty: continue
+
+                    sim_df = run_simulation(params, geo_cfg, mode="IV", iv_task=curve)
+                    loss, rms, align_ratio, merged = self._align_and_score_iv(
+                        sim_df, meas_df, loss_mode=loss_mode, round_ndigits=3,
+                        W=current_W, L=current_L, shape_scale=shape_weight_scale
+                    )
+
+                    weighted_loss = loss * geo_weight
+                    loss_list.append(weighted_loss)
+                    rms_list.append(rms)
+
+                    align_info[meas_key] = align_ratio
+                    breakdown[meas_key] = {"loss": float(loss), "rms": float(rms), "pts": int(len(merged))}
+
+        # 6) 终极 Global Loss 汇总
+        if not loss_list:
+            total_loss = 1e6
+        else:
+            # 直接把 CV 和 所有 IV 的 Loss 求平均，形成最终的 Global Objective
             total_loss = float(np.mean(loss_list))
 
         total_rms = float(max(rms_list)) if rms_list else 100.0

@@ -20,6 +20,7 @@ PARAM_MODULES = {
     # Module 2: Long Channel Base (基准参数 P0)
     # 中心值严格取自 mn5all.l
     # =====================================================
+
     "cv":{
 
         'moin': (3.5, 6.5),  # Nom: 5.0
@@ -41,7 +42,7 @@ PARAM_MODULES = {
 
     "long": {
         # --- Threshold Voltage [cite: 773-774] ---
-        "vth0":    (0.40, 0.42),       # Nom: 0.752
+        "vth0":    (4.1, 4.2),       # Nom: 0.752
         "k1":      (0.2, 1.1),         # Nom: 0.895
         "k2":      (0.005, 0.015),     # Nom: 0.010
         #"k3":      (1.5, 2.5),         # Nom: 1.987
@@ -79,12 +80,12 @@ PARAM_MODULES = {
     "short": {
         #dvt0", "dvt1", "lpe0","lpeb","cdsc","cdscb， "rdsw", "lu0", "prwg","prwb","lint" "dsub","eta0","etab""lvsat", "la0", "lags", "drout","pclm"
         #"dvt0":    (0, 10),  # Nom: 13.54 [cite: 775]
-        "dvt0":    (0, 2.91),
-        "dvt1":    (0.4, 1.2),         # Nom: 0.585 [cite: 775]
-        "dvt2":    (-0.01, 0.04),       # Nom: 0.024 [cite: 776] (正值!)
+        "dvt0":    (2.2, 2.21),
+        "dvt1":    (1e-3, 1.2),         # Nom: 0.585 [cite: 775]
+        "dvt2":    (-0.1, 0.04),       # Nom: 0.024 [cite: 776] (正值!)
         "lpe0":    (8.0e-8, 1.5e-7),   # Nom: 1.01e-7 [cite: 775]
         "lpeb":    (0, 1.5e-6),
-        "cdsc":    (0.1e-4, 2.1e-4),   # Nom: 1646.0 (注意你之前的800太低了)
+
         "lnfactor":  (0.01,0.1),
 
         #"prwg": (0,1),
@@ -94,22 +95,22 @@ PARAM_MODULES = {
         "lub":   (-8e-18,3e-17),
         "luc":  (-1e-9,-3e-11),
 
-        "dsub":     (0.1,0.8),
-        "eta0":     (0.01,0.1),
-        "etab" :    (-0.01,-0.05),
+        #"dsub":     (0.1,0.8),
+        "eta0":     (0.001,1),
+        "etab" :    (-0.51,0.55),
 
 
 
 
         # Vsat 随 L 衰减 [cite: 778] "lvsat = 3.57681E-3"
         "vsat":    (8e4, 6e5),     # Nom: 6.578e4 (这是关键!)
-        #"lvsat":   (1e-3, 10e-3),
+
         "lags":    (1.0e-7, 8.0e-7),
         "la0":     (-2.0e-6,-5.0e-7) ,# Nom: 0.160
         "drout":   (0.02, 0.8),         # Nom: 0.56
-        "rdsw": (0, 400.0),  # Nom: 1646.0 (注意你之前的800
+        "rdsw": (0.1, 10000.0),  # Nom: 1646.0 (注意你之前的800
         "pdiblc1": (0.01, 0.4),         # Nom: 0.28
-        "pclm": (0.001,0.12),  # Nom: 1646.0 (注意你之前的800
+        "pclm": (0.001,3),  # Nom: 1646.0 (注意你之前的800
     },
 }
 
@@ -196,10 +197,35 @@ EXTRACTION_STAGES_IV_SHORT = [
         "trust_region_scale": 0.1
     },
 
+
 ]
+
+GLOBAL_ACTIVE_PARAMS = (
+
+    list(PARAM_MODULES["long"].keys()) +
+    list(PARAM_MODULES["short"].keys())
+)
+GLOBAL_ACTIVE_PARAMS = list(dict.fromkeys(GLOBAL_ACTIVE_PARAMS))
+EXTRACTION_STAGES_ULTIMATE = [
+    {
+        "name": "Stage_Ultimate_36D_Global_Polish",
+        "description": "36维全空间：挑战算法极限，同时拟合电容、长沟道与短沟道特性",
+        "active_params": GLOBAL_ACTIVE_PARAMS,
+        "target_curves": ["all"],
+
+        "geo_keys": [ "long", "short"],
+        "loss_mode": "global_polish",
+        "max_iters": 400, # 极严苛的评估预算
+        "trust_region_scale": 0.8
+    }
+]
+
+
+
 PIPELINES = {
     #"cv": EXTRACTION_STAGES_CV,
     #"iv_long": EXTRACTION_STAGES_IV_LONG,
-    "iv_short": EXTRACTION_STAGES_IV_SHORT  # 新增
+    "iv_short": EXTRACTION_STAGES_IV_SHORT,  # 新增
+    "ultimate_36D": EXTRACTION_STAGES_ULTIMATE  # 🚀 激活终极模式
 
 }

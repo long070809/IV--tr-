@@ -11,7 +11,7 @@ DTYPE = torch.float64
 HSPICE_CMD = r"C:\synopsys\Hspice_P-2019.06-SP1-1\WIN64\hspice.exe" # 修改为你的真实路径
 MODEL_CARD_PATH = r"D:\DeskTop\mn5_spice\model_nmos.l" # 修改为你的真实模型路径
 #MODEL_CARD_PATH = r"D:\DeskTop\CV-学习资料\turbo1\extraction_results\model_after_Stage_2_Polish.l"# 修改为你的真实模型路径
-MODEL_CARD_PATH = r"D:\DeskTop\CV-学习资料\turbo1\extraction_results\11参数长沟道.l"#
+#MODEL_CARD_PATH = r"D:\DeskTop\CV-学习资料\turbo1\extraction_results\11参数长沟道.l"#
 
 
 
@@ -33,9 +33,9 @@ USE_ASPA_WARMUP = True
 USE_ANN_SURROGATE = False
 # ================= 2. 运行参数 =================
 N_TRUST_REGIONS = 4         # 信赖域数量 (TuRBO-m 的 m)
-BATCH_SIZE = 16               # 并行 Batch 大小
+BATCH_SIZE = 4               # 并行 Batch 大小
 N_INIT = 40                  # 初始采样点数量 (通常是维度的 2~3 倍)
-MAX_WORKERS = 16
+MAX_WORKERS = 4
 
 #$$\text{总轮次 (Total Iterations)} \approx \frac{\text{总预算 (MAX\_EVALS)} - \text{初始点 (N\_INIT)}}{\text{每批数量 (BATCH\_SIZE)}}$$
 
