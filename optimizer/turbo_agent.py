@@ -36,7 +36,7 @@ class TurboState:
     length_max: float = 1.6
     failure_counter: int = 0
     success_counter: int = 0
-    failure_tolerance: int = 6
+    failure_tolerance: int = 8
     success_tolerance: int = 2
     best_value: float = -float("inf")
     restart_triggered: bool = False
@@ -65,7 +65,7 @@ class HeterogeneousTurboAgent:
             self.warmup_n = 24
         else:
             # 高维模式: 10 倍维度
-            self.warmup_n = 40
+            self.warmup_n = 80
 
         # 兜底：Warmup 点数不能少于 1 个 Batch
         self.warmup_n = max(self.warmup_n, self.total_batch_size)
@@ -314,14 +314,11 @@ class HeterogeneousTurboAgent:
             cand = self._run_thompson_sampling(tr, center)
             mode_str = "TS (Global Explore)"
         else:
-            try:
-                # 框已经很小，地形近似凸包，切换为 qLogEI 获取极致梯度
-                cand = self._run_qLogEI(tr, center)
-                mode_str = "qLogEI (Local Fine-tune)"
-            except Exception as e:
-                # 兜底防护：如果 qLogEI 遇到病态矩阵报错，自动降级回 TS
-                cand = self._run_thompson_sampling(tr, center)
-                mode_str = "TS (Fallback from EI Error)"
+
+            # 框已经很小，地形近似凸包，切换为 qLogEI 获取极致梯度
+            cand = self._run_qUCB(tr, center, beta=0.5)
+            mode_str = "qLogEI (Local Fine-tune)"
+
 
         print(f"      🔬 [Phase-Aware] L={tr.length:.4f} | Triggered Mode: {mode_str}")
         return cand
@@ -382,5 +379,33 @@ class HeterogeneousTurboAgent:
             num_restarts=3,  # 重启次数不需要太多，因为框已经很小了
             raw_samples=128,  # 在小框里撒 128 个起点绝对够了
             options={"batch_limit": 3, "maxiter": 100},  # 限制计算时间
+        )
+        return candidates
+
+    def _run_qUCB(self, tr, center, beta=0.5):
+        """
+        使用 qUCB 在当前 Trust Region 内生成一批候选点
+        说明：
+        - qUCB 是“最大化”采集函数，因此要求 self.train_Y 是“越大越好”的目标
+        - 如果你的 train_Y 存的是原始 loss（越小越好），请先转成 -loss 再训练 GP
+        """
+        tr_lb, tr_ub = self._get_tr_bounds(tr, center)
+
+        # BoTorch optimize_acqf 需要的 bounds 形状: (2, dim)
+        acq_bounds = torch.stack([tr_lb, tr_ub])
+
+        # qUCB 采集函数
+        acq_func = qUpperConfidenceBound(
+            model=self.model,
+            beta=beta,
+        )
+
+        candidates, _ = optimize_acqf(
+            acq_function=acq_func,
+            bounds=acq_bounds,
+            q=tr.batch_size,
+            num_restarts=5,
+            raw_samples=128,
+            options={"batch_limit": 5, "maxiter": 100},
         )
         return candidates

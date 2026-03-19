@@ -52,8 +52,7 @@ def load_params_from_model_card(model_card_path, param_names):
 
 # 🚀 [新增] 告诉算法，哪些参数需要用“对数空间”去探索？
 # 把那些跨越了 3 个数量级以上，或者你觉得需要极高精度的参数名字写进来
-LOG_SCALE_PARAMS = ["rdsw"]  # 根据你的 device_setup 里的名字修改
-
+LOG_SCALE_PARAMS = ["rdsw"]
 
 def denormalize_params(norm_tensor, active_names, bounds_dict):
     """

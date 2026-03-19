@@ -579,13 +579,15 @@ class SpiceDriver:
 
                     300.0 * val_idvg_log +
 
-                    30.0 * val_idvg_lin +
+                    #30.0 * val_idvg_lin +
 
-                    100.0 * val_idvg_gm +
+                    50.0 * val_idvg_gm +
 
                     30.0 * val_idvd_lin +
 
-                    100.0 * val_idvd_gds +
+                    #30 * val_idvd_gds +
+
+
 
                     200.0 * val_loss_ion
 
@@ -901,7 +903,7 @@ class SpiceDriver:
             total_loss = 1e6
         else:
             # 直接把 CV 和 所有 IV 的 Loss 求平均，形成最终的 Global Objective
-            total_loss = float(np.mean(loss_list))
+            total_loss = float(np.sum(loss_list))
 
         total_rms = float(max(rms_list)) if rms_list else 100.0
 

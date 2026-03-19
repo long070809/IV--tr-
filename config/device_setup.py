@@ -42,14 +42,14 @@ PARAM_MODULES = {
 
     "long": {
         # --- Threshold Voltage [cite: 773-774] ---
-        "vth0":    (4.1, 4.2),       # Nom: 0.752
+        "vth0":    (0.41, 0.42),       # Nom: 0.752
         "k1":      (0.2, 1.1),         # Nom: 0.895
         "k2":      (0.005, 0.015),     # Nom: 0.010
         #"k3":      (1.5, 2.5),         # Nom: 1.987
         #"k3b":     (1.3, 2.0),         # Nom: 1.682 [cite: 774]
 
         # --- Mobility [cite: 776-777] ---
-        "u0":      (0.005, 0.15),     # Nom: 0.046
+        "u0":      (0.005, 0.4),     # Nom: 0.046
         "ua":      (-5e-10, 1e-8), # Nom: -5.72e-10
         "ub":      (1.0e-19, 1e-16), # Nom: 3.76e-18
         "uc":      (-6.0e-19, 1.1e-9), # Nom: 8.80e-11
@@ -90,12 +90,12 @@ PARAM_MODULES = {
 
         #"prwg": (0,1),
         "lint": (-1e-8,8e-8),
-        "lu0":   (0.001, 0.1),
+        "lu0":   (0.001, 0.2),
         "lua":   (-1e-8,1e-8),
-        "lub":   (-8e-18,3e-17),
-        "luc":  (-1e-9,-3e-11),
+        "lub":   (-8e-18,1e-17),
+        "luc":  (-1e-9,5e-9),
 
-        #"dsub":     (0.1,0.8),
+        "dsub":     (0.1,0.8),
         "eta0":     (0.001,1),
         "etab" :    (-0.51,0.55),
 
@@ -107,10 +107,10 @@ PARAM_MODULES = {
 
         "lags":    (1.0e-7, 8.0e-7),
         "la0":     (-2.0e-6,-5.0e-7) ,# Nom: 0.160
-        "drout":   (0.02, 0.8),         # Nom: 0.56
+        #"drout":   (0.1, 0.5),         # Nom: 0.56
         "rdsw": (0.1, 10000.0),  # Nom: 1646.0 (注意你之前的800
         "pdiblc1": (0.01, 0.4),         # Nom: 0.28
-        "pclm": (0.001,3),  # Nom: 1646.0 (注意你之前的800
+        "pclm": (0.1,0.3),  # Nom: 1646.0 (注意你之前的800
     },
 }
 
@@ -131,8 +131,7 @@ DEVICE_TYPE = "nmos"
 GEOMETRIES = {
     "long": {"W": 5e-6, "L": 20e-6, "weight": 2},
     "short": {"W": 5e-6, "L": 0.18e-6, "weight": 3},
-    "narrow": {"W": 0.22e-6, "L": 20e-6, "weight": 1.0},
-    "small": {"W": 0.22e-6, "L": 0.6e-6, "weight": 1.0},
+
     "cv_macro": {"W": 1000e-6, "L": 1e-6, "nf": 100, "m": 1,"weight": 2}
 }
 
@@ -140,8 +139,7 @@ GEOMETRIES = {
 MEAS_FILES = {
     "long": "5-20data.mea",
     "short": "5-p18data.mea",
-    "narrow": "die1_mn50_data_w_0p22_L_20p0_t_25p0.mea",
-    "small": "die1_mn50_data_w_0p22_L_0p6_t_25p0.mea",
+
     "cv_macro": "MX_mn5_cgg_T25_die1.mea"
 }
 #    "short": "5-p18data.mea",    "long": "5-20data.mea",
@@ -215,7 +213,7 @@ EXTRACTION_STAGES_ULTIMATE = [
 
         "geo_keys": [ "long", "short"],
         "loss_mode": "global_polish",
-        "max_iters": 400, # 极严苛的评估预算
+        "max_iters": 1200, # 极严苛的评估预算
         "trust_region_scale": 0.8
     }
 ]
