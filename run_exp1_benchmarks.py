@@ -21,7 +21,7 @@ BATCH_SIZE = 8  # TuRBO 和 BO 每一轮吐出的候选点数量 (与线程数�
 MAX_ITERATIONS = 100 # 🏆 [重构] 算法迭代轮次 (不再是评估次数)。
 # 比如: 40 轮 * 8 并发 = 320 次 SPICE 仿真
 #ALGORITHMS = ["Standard_BO", "GA", "TuRBO-1"]
-ALGORITHMS = ["TuRBO-1"]  # 先测 BO，再测 GA，最后 TuRBO 惊艳登场
+ALGORITHMS = ["Standard_BO"]  # 先测 BO，再测 GA，最后 TuRBO 惊艳登场
 SEEDS = [10]  # 测试种子
 #TARGET_PIPELINE = "iv_short"
 TARGET_PIPELINE = "ultimate_36D"
@@ -48,7 +48,18 @@ def load_params_from_model_card(model_card_path, param_names):
         m = pat.search(text)
         out[name] = float(m.group(1)) if m else None
     return out
-
+# =========================================================
+# 补充：归一化函数 (用于热启动，将物理值映射到 [0, 1])
+# =========================================================
+def normalize_params(phys_dict, active_names, bounds_dict):
+    vals = []
+    for name in active_names:
+        low, high = bounds_dict[name]
+        p_val = phys_dict.get(name, (low + high) / 2.0)
+        norm = (p_val - low) / (high - low + 1e-30)
+        norm = max(0.0, min(1.0, norm))
+        vals.append(norm)
+    return torch.tensor([vals], dtype=DTYPE, device=DEVICE)
 
 # 🚀 [新增] 告诉算法，哪些参数需要用“对数空间”去探索？
 # 把那些跨越了 3 个数量级以上，或者你觉得需要极高精度的参数名字写进来
@@ -102,6 +113,7 @@ def export_best_params_to_l_file(template_l_path, output_l_path, best_params_dic
 
 # ================= SPICE 评估追踪器 (按【轮次】和【时间】追踪) =================
 # ================= SPICE 评估追踪器 (解耦优化目标与评估指标) =================
+# ================= SPICE 评估追踪器 (解耦优化目标与评估指标 + 全局参数继承) =================
 class IterationTracker:
     def __init__(self, driver, base_params, stage_cfg, dynamic_bounds, max_iters):
         self.driver = driver
@@ -114,11 +126,13 @@ class IterationTracker:
         self.evals_in_current_iter = 0
 
         # 🚀 [核心修改] 分离两个指标
-        self.best_opt_loss = float('inf')  # 算法后台优化的加权 Loss (带惩罚项)
-        self.best_real_mse = float('inf')  # 真正要画进图表里的纯净 MSE (真实物理误差)
+        self.best_opt_loss = float('inf')
+        self.best_real_mse = float('inf')
 
+        # 🚀 [区别三：参数继承] 维护一个全局最优基准池，随着优化的进行不断进化
+        self.current_best_params = base_params.copy()
         self.best_params = None
-        self.history = []  # 记录: (迭代轮次, 真实MSE, 累计时间)
+        self.history = []
 
         self.start_time = time.time()
         self.lock = threading.Lock()
@@ -129,36 +143,33 @@ class IterationTracker:
         norm_tensor = torch.tensor(norm_array, dtype=DTYPE, device=DEVICE)
         cand_phys = denormalize_params(norm_tensor, self.stage_cfg["active_params"], self.dynamic_bounds)
 
-        sim_params = self.base_params.copy()
+        # 🚀 [区别三：参数继承] 每次仿真不是基于死的 base_params，而是基于目前找到的最好参数
+        sim_params = self.current_best_params.copy()
         sim_params.update(cand_phys)
 
         res = self.driver.run_stage(sim_params, stage=self.stage_cfg, dynamic_bounds=self.dynamic_bounds,
                                     debug_align=False)
 
         opt_loss = float(res["loss"])
-        # 兜底：如果你还没改 driver，默认 real_mse = opt_loss
         real_mse = float(res.get("rms", opt_loss))
 
         with self.lock:
-            # 🏆 裁判标准：只要加权 Loss 下降了，我们就认为物理上找到了更好的点
             if opt_loss < self.best_opt_loss:
                 self.best_opt_loss = opt_loss
-                self.best_real_mse = real_mse  # 🚀 同时把这个好点对应的真实 MSE 存进保险箱
+                self.best_real_mse = real_mse
                 self.best_params = cand_phys.copy()
+                # 🚀 [区别三：参数继承] 只要找到了更好的点，立刻更新全局最优基因库
+                self.current_best_params.update(cand_phys)
 
             self.evals_in_current_iter += 1
             if self.evals_in_current_iter >= BATCH_SIZE:
                 self.current_iter += 1
                 elapsed = time.time() - self.start_time
-                # 📝 写进日记本的是：当前轮次、最好点的【真实 MSE】、消耗时间
-                self.history.append((self.current_iter, self.best_real_mse,self.best_opt_loss, elapsed))
+                self.history.append((self.current_iter, self.best_real_mse, self.best_opt_loss, elapsed))
                 self.evals_in_current_iter = 0
                 print(
-            f" 📊 [Tracker] Iteration: {self.current_iter}/{self.max_iters} | Real MSE: {self.best_real_mse:.4f}% (Opt Loss: {self.best_opt_loss:.1f})")
-        return opt_loss  # ⚠️ 必须返回 opt_loss，因为 GA 算法需要靠这个带有惩罚的值来进化！
-
-
-
+                    f" 📊 [Tracker] Iteration: {self.current_iter}/{self.max_iters} | Real MSE: {self.best_real_mse:.4f}% (Opt Loss: {self.best_opt_loss:.1f})")
+        return opt_loss
 
     def _evaluate_batch(self, norm_tensor_batch):
         if self.current_iter >= self.max_iters: raise RuntimeError("Max iterations reached.")
@@ -171,7 +182,9 @@ class IterationTracker:
         for i in range(batch_size):
             p = denormalize_params(norm_tensor_batch[i], active_names, self.dynamic_bounds)
             phys_list.append(p)
-            full_p = self.base_params.copy()
+
+            # 🚀 [区别三：参数继承] 基于进化的 current_best_params 进行拼接
+            full_p = self.current_best_params.copy()
             full_p.update(p)
             tasks.append(full_p)
 
@@ -183,28 +196,26 @@ class IterationTracker:
                 res = fut.result()
                 opt_l = float(res["loss"])
                 real_m = float(res.get("rms", opt_l))
-
                 opt_losses.append(opt_l)
 
-                # 🏆 裁判标准：同上
                 with self.lock:
                     if opt_l < self.best_opt_loss:
                         self.best_opt_loss = opt_l
-                        self.best_real_mse = real_m  # 🚀 保存纯净 MSE
+                        self.best_real_mse = real_m
                         self.best_params = phys_list[i].copy()
+                        # 🚀 [区别三：参数继承] 更新全局最优基因库
+                        self.current_best_params.update(phys_list[i])
 
         with self.lock:
             self.current_iter += 1
             elapsed = time.time() - self.start_time
-            # 📝 写进日记本的是：当前轮次、最好点的【真实 MSE】、消耗时间
-            self.history.append((self.current_iter, self.best_real_mse,self.best_opt_loss, elapsed))
+            self.history.append((self.current_iter, self.best_real_mse, self.best_opt_loss, elapsed))
             print(
                 f"      📊 [Tracker] Iteration: {self.current_iter}/{self.max_iters} | Real MSE: {self.best_real_mse:.4f}% (Opt Loss: {self.best_opt_loss:.1f})")
 
-        # ⚠️ 必须返回 opt_losses 的负值给 TuRBO/BO，因为它们是在做【数学最大化】
         return torch.tensor([-l for l in opt_losses], dtype=DTYPE, device=DEVICE).view(-1, 1)
 
-
+# ================= 主实验函数 =================
 # ================= 主实验函数 =================
 # ================= 主实验函数 =================
 def run_experiment():
@@ -225,6 +236,12 @@ def run_experiment():
     dynamic_bounds = {name: list(PARAM_BOUNDS_DICT[name]) for name in active_names}
     dim = len(active_names)
 
+    # 🚀 [区别一：热启动准备] 计算标称参数的归一化坐标
+    stage_initial_params = {}
+    for name in active_names:
+        stage_initial_params[name] = base_params.get(name, 0.0)
+    warm_start_norm = normalize_params(stage_initial_params, active_names, dynamic_bounds)
+
     out_dir = Path("./extraction_results")
     out_dir.mkdir(exist_ok=True)
     final_csv = out_dir / f"Iteration_Time_Benchmark_{dim}D.csv"
@@ -233,16 +250,13 @@ def run_experiment():
     for algo in ALGORITHMS:
         for seed in SEEDS:
             print(f"\n▶️ Running {algo} | Seed: {seed} | Dim: {dim}")
-            # 注意：传入的是 MAX_ITERATIONS (轮次)，而不是总点数
             tracker = IterationTracker(driver, base_params, stage_cfg, dynamic_bounds, MAX_ITERATIONS)
 
             try:
                 if algo == "GA":
-                    # GA 的 max_evals 参数换算：总点数 = 轮次 * BatchSize
                     run_ga(tracker._evaluate_single, dim, MAX_ITERATIONS * BATCH_SIZE, seed)
 
                 elif algo == "Standard_BO":
-                    # BO 的评估总数 = 轮次 * BatchSize
                     run_standard_bo(tracker._evaluate_batch, dim, MAX_ITERATIONS * BATCH_SIZE, BATCH_SIZE, seed)
 
                 elif algo.startswith("TuRBO"):
@@ -252,36 +266,39 @@ def run_experiment():
                     agent = HeterogeneousTurboAgent(bounds=bounds_t, active_param_names=active_names,
                                                     n_trust_regions=n_tr, batch_size=BATCH_SIZE, seed=seed)
 
-                    # 循环执行每一轮迭代
+                    loop_idx = 0
                     while tracker.current_iter < MAX_ITERATIONS:
                         c = agent.ask()
+
+                        # 🚀 [区别一：热启动注入] 第 0 轮强制将第 0 个样本替换为半导体物理的标称值
+                        if loop_idx == 0:
+                            c[0] = warm_start_norm.view(-1)
+                            print(f"       -> 💉 [{algo}] Injected Warm Start point into Batch 0")
+
                         y = tracker._evaluate_batch(c)
                         agent.tell(c, y)
 
-                        # 🚀 [修改处 1] 打印真实的 MSE 和 加权的 Opt Loss
                         print(
                             f"      📈 [{algo}] Iteration: {tracker.current_iter}/{MAX_ITERATIONS} | Real MSE: {tracker.best_real_mse:.4f}% (Opt Loss: {tracker.best_opt_loss:.1f}) | Time: {time.time() - tracker.start_time:.1f}s")
+                        loop_idx += 1
 
             except Exception as e:
                 if "Max iterations reached" not in str(e) and "Max evals reached" not in str(e):
                     print(f"⚠️ Error during {algo}: {e}")
 
             duration = time.time() - tracker.start_time
-            # 🚀 [修改处 2] 结束时打印真实的 MSE
-            print(f"✅ {algo} (Seed {seed}) Finished. Time: {duration:.1f}s | Best Real MSE: {tracker.best_real_mse:.4f}%")
+            print(
+                f"✅ {algo} (Seed {seed}) Finished. Time: {duration:.1f}s | Best Real MSE: {tracker.best_real_mse:.4f}%")
 
-            # --- 💾 保存 CSV 数据 (包含时间维度) ---
-            df = pd.DataFrame(tracker.history, columns=["Iteration", "Best_Real_MSE","Best_Opt_Loss", "Elapsed_Time_s"])
+            df = pd.DataFrame(tracker.history,
+                              columns=["Iteration", "Best_Real_MSE", "Best_Opt_Loss", "Elapsed_Time_s"])
             df["Algorithm"] = algo
             df["Seed"] = seed
             all_results_list.append(df)
 
-            # 覆盖写入总 CSV
             pd.concat(all_results_list, ignore_index=True).to_csv(final_csv, index=False)
 
-            # 导出最优 .l 模型卡
             if tracker.best_params:
-                # 🚀 [修改处 3] 文件名里的 L (Loss) 改成 MSE
                 l_name = out_dir / f"Best_{algo}_S{seed}_MSE{tracker.best_real_mse:.2f}.l"
                 export_best_params_to_l_file(MODEL_CARD_PATH, str(l_name), tracker.best_params)
                 print(f"    💾 [Saved] {l_name.name}")

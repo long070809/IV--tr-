@@ -213,7 +213,7 @@ EXTRACTION_STAGES_ULTIMATE = [
 
         "geo_keys": [ "long", "short"],
         "loss_mode": "global_polish",
-        "max_iters": 1200, # 极严苛的评估预算
+        "max_iters": 800, # 极严苛的评估预算
         "trust_region_scale": 0.8
     }
 ]

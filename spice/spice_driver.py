@@ -583,9 +583,9 @@ class SpiceDriver:
 
                     50.0 * val_idvg_gm +
 
-                    30.0 * val_idvd_lin +
+                    #30.0 * val_idvd_lin +
 
-                    #30 * val_idvd_gds +
+                    50.0 * val_idvd_gds +
 
 
 

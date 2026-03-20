@@ -310,13 +310,13 @@ class HeterogeneousTurboAgent:
         根据信任域边长 L，自适应切换 TS (全局快搜) 和 qLogEI (局部精修)
         """
         # 阈值设为 0.2，加一点浮点数安全余量
-        if tr.length > 0.2 + 1e-5:
+        if tr.length > 2 + 1e-5:
             cand = self._run_thompson_sampling(tr, center)
             mode_str = "TS (Global Explore)"
         else:
 
             # 框已经很小，地形近似凸包，切换为 qLogEI 获取极致梯度
-            cand = self._run_qUCB(tr, center, beta=0.5)
+            cand = self._run_qLogEI(tr, center)
             mode_str = "qLogEI (Local Fine-tune)"
 
 
